@@ -1,0 +1,23 @@
+# Python / build
+.venv/
+__pycache__/
+build/
+dist/
+*.spec
+
+# FFmpeg statis (opsional, jangan di-commit: besar & punya lisensi sendiri)
+bin/ffmpeg*
+bin/ffprobe*
+
+# Video & hasil
+*_episodes/
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+
+# macOS / editor
+.DS_Store
+.idea/
+.vscode/
