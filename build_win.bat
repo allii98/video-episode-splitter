@@ -13,7 +13,11 @@ if "%HAVE%"=="1" set EXTRA=--add-binary "bin\ffmpeg.exe;bin" --add-binary "bin\f
 if "%HAVE%"=="1" echo FFmpeg ditemukan di bin, akan dibundel.
 if "%HAVE%"=="0" echo FFmpeg tidak dibundel. Pengguna perlu memasang FFmpeg dan menambahkannya ke PATH.
 
-pyinstaller --noconfirm --windowed --name EpisodeSplitter %EXTRA% episode_splitter.py
+set ICON=
+if exist assets\icon.ico set ICON=--icon assets\icon.ico
+if exist assets\icon.ico echo Memakai ikon assets\icon.ico
+
+pyinstaller --noconfirm --windowed --name EpisodeSplitter %ICON% %EXTRA% episode_splitter.py
 
 echo.
 echo Selesai: dist\EpisodeSplitter\EpisodeSplitter.exe

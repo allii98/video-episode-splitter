@@ -64,6 +64,20 @@ Ingin FFmpeg ikut dibundel? Taruh build FFmpeg **statis** (`ffmpeg` dan `ffprobe
 
 Build otomatis: buat tag versi (`git tag v1.0.0 && git push origin v1.0.0`) dan GitHub Actions akan membangun ketiga platform lalu melampirkannya ke Releases.
 
+## Mengganti ikon aplikasi
+
+1. Siapkan logo berformat **PNG persegi**, minimal 1024x1024 (latar transparan lebih baik).
+2. Ganti file `assets/icon.png` dengan logomu.
+3. Jalankan:
+   ```bash
+   pip install pillow
+   python3 tools/make_icons.py
+   ```
+   Skrip ini membuat `assets/icon.icns` (macOS) dan `assets/icon.ico` (Windows). Logo kotak penuh otomatis diberi sudut membulat untuk macOS.
+4. Commit ketiga file di folder `assets/`, lalu bangun ulang aplikasi (`./build_mac.sh`, `build_win.bat`, atau buat tag versi baru).
+
+Ikon hanya muncul pada aplikasi hasil build. Saat dijalankan dengan `python3 episode_splitter.py`, Dock di Mac tetap menampilkan ikon Python.
+
 ## Catatan hak cipta
 
 Gunakan hanya untuk video milikmu sendiri atau yang kamu punya izinnya. Mengunggah ulang film atau konten berhak cipta milik orang lain dapat berujung pada klaim hak cipta atau penghapusan konten.

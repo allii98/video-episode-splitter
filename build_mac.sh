@@ -15,7 +15,13 @@ else
   echo ">> FFmpeg tidak dibundel. Pengguna perlu: brew install ffmpeg"
 fi
 
-pyinstaller --noconfirm --windowed --name EpisodeSplitter "${EXTRA[@]}" episode_splitter.py
+ICON=()
+if [[ -f assets/icon.icns ]]; then
+  ICON=(--icon assets/icon.icns)
+  echo ">> Memakai ikon assets/icon.icns"
+fi
+
+pyinstaller --noconfirm --windowed --name EpisodeSplitter "${ICON[@]}" "${EXTRA[@]}" episode_splitter.py
 
 echo
 echo "Selesai: dist/EpisodeSplitter.app"
