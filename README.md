@@ -8,6 +8,11 @@ Bagi video panjang (film, podcast, rekaman live) menjadi **N episode** secara ot
 - **Geser titik potong ke jeda hening terdekat** agar episode tidak terpotong di tengah dialog.
 - **Label episode otomatis** di tengah atas setiap video ("Episode 1", "Episode 2", dst.). Templat bisa diubah, misalnya `Episode {n}/{total}`, lengkap dengan nomor awal, warna, dan ukuran.
 - **Watermark logo (gambar) atau teks**: 5 posisi, ukuran dan opasitas bisa diatur. Teks mendukung warna, huruf tebal, bayangan, dan semua huruf (termasuk emoji), tanpa bergantung pada fitur `drawtext` FFmpeg.
+- **Pengaturan Facebook & Reels** (bagian yang bisa dilipat):
+  - **Format video**: 9:16 Reels (1080x1920), 4:5 Feed, 1:1, atau 16:9. Jika rasio berbeda, video ditampilkan utuh dengan latar blur dari video itu sendiri, atau dipotong agar memenuhi layar. Pada format vertikal, judul dan subtitle otomatis menjauhi area tombol Reels.
+  - **Audio & narasi**: atur volume audio asli (sampai mute), tambahkan musik latar atau voice over (diulang otomatis bila lebih pendek), dengan opsi mengecilkan musik saat ada suara di video asli.
+  - **Subtitle `.srt`**: dibakar ke video dengan kotak latar semi-transparan agar mudah dibaca di HP.
+  - **Templat nama file** (misalnya `Ep_{nn}_{judul}`) dan **metadata_upload.csv / .txt** berisi caption dan komentar sematan tiap episode dari templatmu sendiri, termasuk slot link afiliasi.
 - 3 mode render:
   | Mode | Kecepatan | Presisi |
   | :--- | :--- | :--- |
@@ -18,11 +23,11 @@ Bagi video panjang (film, podcast, rekaman live) menjadi **N episode** secara ot
 - **Progres jelas**: tahap proses, persentase, perkiraan sisa waktu, tombol **Batal**, dan tombol **Buka folder** setelah selesai. Semua isian terkunci selama proses berjalan.
 - Dialog **Pilih file / folder** native.
 
-> Watermark dan label episode memerlukan re-encode, jadi mode **Cepat** otomatis berpindah ke mode **GPU**. Matikan keduanya jika ingin pemotongan tanpa re-encode.
+> Watermark, label episode, subtitle, perubahan format, dan perubahan audio memerlukan re-encode, jadi mode **Cepat** otomatis berpindah ke mode **GPU**. Matikan semuanya jika ingin pemotongan tanpa re-encode.
 
 ## Persyaratan
 
-- **FFmpeg** (termasuk `ffprobe`) di PATH
+- **FFmpeg 4.4 atau lebih baru** (termasuk `ffprobe`) di PATH
   - macOS: `brew install ffmpeg`
   - Windows: `winget install Gyan.FFmpeg`
 - **Python 3.10 - 3.12** (hanya jika menjalankan dari source)

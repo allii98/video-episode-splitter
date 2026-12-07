@@ -139,29 +139,181 @@ def probe_size(path):
     return int(w), int(h)
 
 
-def build_filter(video_w, wm, label):
-    """Susun filter_complex. Input: 0=video, 1=watermark (jika ada), berikutnya=label (jika ada).
-    wm: {"pos","size","op"} atau None. label: {"size"} atau None (selalu di tengah atas)."""
+def has_audio(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a",
+         "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, **NOWIN).stdout.strip()
+    return bool(out)
+
+
+# Format output: ukuran (lebar, tinggi) tujuan
+FORMATS = {"9x16": (1080, 1920), "4x5": (1080, 1350),
+           "1x1": (1080, 1080), "16x9": (1920, 1080)}
+
+
+def build_filter(src_w, src_h, fmt="orig", fit="blur", wm=None, label=None,
+                 sub=None, audio=None):
+    """Susun filter_complex. Urutan input HARUS sama dengan run_job:
+    0=video, lalu watermark, label, subtitle (concat), BGM, masing-masing hanya jika ada.
+    wm: {"pos","size","op"}. label: {"size"} (tengah atas). sub: {"size"}.
+    audio: {"orig","bgm","duck","has","bgm_file"}.
+    Hasil: (filter, audio_diubah). Video keluar di [v], audio di [a] jika audio_diubah."""
     chains, cur, idx = [], "[0:v]", 1
+    W, H = FORMATS.get(fmt, (src_w, src_h))
+    portrait = H > W * 1.2
+
+    if fmt in FORMATS:
+        if fit == "fill":
+            chains.append(f"{cur}scale={W}:{H}:force_original_aspect_ratio=increase,"
+                          f"crop={W}:{H},setsar=1[f0]")
+        else:  # utuh di tengah, sisa area diisi versi blur dari video itu sendiri
+            bw, bh = W // 4 // 2 * 2, H // 4 // 2 * 2
+            chains.append(
+                f"{cur}split[s0][s1];"
+                f"[s0]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
+                f"boxblur=10:2,scale={W}:{H},setsar=1[bg];"
+                f"[s1]scale={W}:{H}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                f"setsar=1[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2[f0]")
+        cur = "[f0]"
+
     if wm:
-        w = max(16, int(video_w * wm["size"] / 100) // 2 * 2)
-        m = max(4, int(video_w * 0.02))
+        w = max(16, int(W * wm["size"] / 100) // 2 * 2)
+        m = max(4, int(W * 0.02))
         xy = {
             "tl": f"{m}:{m}", "tr": f"W-w-{m}:{m}",
             "bl": f"{m}:H-h-{m}", "br": f"W-w-{m}:H-h-{m}",
             "c": "(W-w)/2:(H-h)/2",
         }.get(wm["pos"], f"W-w-{m}:H-h-{m}")
         alpha = min(1.0, max(0.05, wm["op"] / 100))
-        out = "[vw]" if label else "[v]"
         chains.append(f"[{idx}:v]scale={w}:-1,format=rgba,colorchannelmixer=aa={alpha:.2f}[wm];"
-                      f"{cur}[wm]overlay={xy}:format=auto{out}")
-        cur, idx = out, idx + 1
+                      f"{cur}[wm]overlay={xy}:format=auto[o1]")
+        cur, idx = "[o1]", idx + 1
     if label:
-        w = max(16, int(video_w * label["size"] / 100) // 2 * 2)
-        m = max(8, int(video_w * 0.03))
+        w = max(16, int(W * label["size"] / 100) // 2 * 2)
+        # video vertikal: turunkan sedikit agar tidak tertutup tombol Reels di atas
+        m = int(H * 0.09) if portrait else max(8, int(W * 0.03))
         chains.append(f"[{idx}:v]scale={w}:-1,format=rgba[lb];"
-                      f"{cur}[lb]overlay=(W-w)/2:{m}:format=auto[v]")
-    return ";".join(chains)
+                      f"{cur}[lb]overlay=(W-w)/2:{m}:format=auto[o2]")
+        cur, idx = "[o2]", idx + 1
+    if sub:
+        w = max(16, int(min(W, H) * sub["size"] / 100) // 2 * 2)
+        # video vertikal: naikkan agar tidak tertutup caption & tombol Reels di bawah
+        m = int(H * 0.2) if portrait else int(H * 0.05)
+        chains.append(f"[{idx}:v]scale={w}:-1,format=rgba[sb];"
+                      f"{cur}[sb]overlay=(W-w)/2:H-h-{m}:format=auto[o3]")
+        cur, idx = "[o3]", idx + 1
+    chains.append(f"{cur}null[v]")
+
+    aout = False
+    if audio:
+        norm = "aformat=sample_rates=48000:channel_layouts=stereo"
+        ov, bv = audio["orig"] / 100, audio["bgm"] / 100
+        orig = audio["has"] and ov > 0
+        if audio["bgm_file"]:
+            chains.append(f"[{idx}:a]volume={bv:.2f},{norm}[bgm]")
+            if orig:
+                if audio["duck"]:  # BGM mengecil otomatis saat audio asli berbunyi
+                    chains.append(f"[0:a]volume={ov:.2f},{norm},asplit[or][sc]")
+                    chains.append("[bgm][sc]sidechaincompress=threshold=0.03:ratio=8:"
+                                  "attack=20:release=400[bgd]")
+                    bg = "[bgd]"
+                else:
+                    chains.append(f"[0:a]volume={ov:.2f},{norm}[or]")
+                    bg = "[bgm]"
+                chains.append(f"[or]{bg}amix=inputs=2:duration=first:"
+                              f"dropout_transition=0:normalize=0[a]")
+            else:
+                chains.append("[bgm]anull[a]")
+            aout = True
+        elif audio["has"]:
+            chains.append(f"[0:a]volume={ov:.2f}[a]")
+            aout = True
+    return ";".join(chains), aout
+
+
+# ---------------------------------------------------------------- subtitle & nama
+def parse_srt(path):
+    """File .srt -> [{"s","e","t"}] (detik). Tag HTML/ASS sederhana dibuang."""
+    raw = Path(path).read_bytes()
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    ts = r"(\d+):(\d+):(\d+)[,.](\d+)"
+    cues = []
+    for block in re.split(r"\r?\n\s*\r?\n", text.replace("\r\n", "\n")):
+        lines = [x for x in block.strip().split("\n")]
+        for k, line in enumerate(lines):
+            m = re.search(ts + r"\s*-->\s*" + ts, line)
+            if not m:
+                continue
+            g = [int(x) for x in m.groups()]
+            s = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 10 ** len(m.group(4))
+            e = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 10 ** len(m.group(8))
+            t = "\n".join(lines[k + 1:])
+            t = re.sub(r"<[^>]+>|\{\\[^}]*\}", "", t).strip()
+            if t and e > s:
+                cues.append({"s": round(s, 3), "e": round(e, 3), "t": t})
+            break
+    cues.sort(key=lambda c: c["s"])
+    return cues
+
+
+def write_sub_list(path, cues, start, length):
+    """Daftar concat (ffconcat) subtitle untuk satu episode.
+    cues: [(mulai, selesai, nama_png)] terurut, waktu relatif ke video asli."""
+    lines, t = ["ffconcat version 1.0"], 0.0
+
+    def add(name, d):
+        if d > 0.001:
+            lines.extend([f"file '{name}'", f"duration {d:.3f}"])
+
+    for s, e, name in cues:
+        s, e = max(s - start, t), min(e - start, length)
+        if e <= s:
+            continue
+        add("blank.png", s - t)
+        add(name, e - s)
+        t = e
+    add("blank.png", max(length - t, 0.0) + 1.0)
+    lines.append("file 'blank.png'")
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def fill(tpl, ctx):
+    """Ganti {kunci} di templat. Kurung kurawal lain dibiarkan apa adanya."""
+    return re.sub(r"\{(\w+)\}", lambda m: str(ctx.get(m.group(1), m.group(0))), tpl)
+
+
+def safe_name(s):
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", s).strip().strip(".")
+    return s[:150] or "episode"
+
+
+def hms(sec):
+    sec = int(round(sec))
+    return f"{sec // 3600:02d}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
+
+
+def write_metadata(outdir, rows):
+    """metadata_upload.csv (UTF-8 BOM agar terbaca Excel) dan metadata_upload.txt."""
+    import csv
+    keys = ["episode", "file", "mulai", "selesai", "durasi", "caption", "komentar_sematan"]
+    with open(outdir / "metadata_upload.csv", "w", newline="", encoding="utf-8-sig") as f:
+        wr = csv.DictWriter(f, fieldnames=keys)
+        wr.writeheader()
+        wr.writerows(rows)
+    parts = []
+    for r in rows:
+        parts.append(f"===== EPISODE {r['episode']} =====\n"
+                     f"File   : {r['file']}\n"
+                     f"Bagian : {r['mulai']} - {r['selesai']} ({r['durasi']})\n\n"
+                     f"[CAPTION]\n{r['caption']}\n\n"
+                     f"[KOMENTAR SEMATAN]\n{r['komentar_sematan']}\n")
+    (outdir / "metadata_upload.txt").write_text("\n".join(parts), encoding="utf-8")
 
 
 def pick_hw_encoder():
@@ -237,6 +389,7 @@ def fmt_dur(sec):
 def run_job(p):
     tmp_png = None
     label_dir = None
+    sub_dir = None
     out = None
     try:
         set_stage("prepare", "Memeriksa video…")
@@ -287,19 +440,61 @@ def run_job(p):
                 label_files.append(fp)
             log(f"Label episode aktif ({n} gambar)")
 
-        wm_filter = None
-        if wm_file or label_files:
-            vw, _ = probe_size(src)
-            wm_filter = build_filter(
-                vw,
+        # --- subtitle: satu PNG per teks unik (dibuat di jendela aplikasi)
+        sub_cues = []
+        if p.get("subs"):
+            imgs = p.get("subimgs") or []
+            sub_dir = tempfile.mkdtemp(prefix="epsub_")
+            blank = decode_png(p.get("subblank"))
+            if not blank:
+                raise ValueError("Gambar subtitle tidak valid")
+            Path(sub_dir, "blank.png").write_bytes(blank)
+            for k, d in enumerate(imgs):
+                raw = decode_png(d)
+                if not raw:
+                    raise ValueError("Gambar subtitle tidak valid")
+                Path(sub_dir, f"s{k}.png").write_bytes(raw)
+            for q in p["subs"]:
+                k = int(q["i"])
+                if 0 <= k < len(imgs):
+                    sub_cues.append((float(q["s"]), float(q["e"]), f"s{k}.png"))
+            sub_cues.sort()
+            log(f"Subtitle aktif ({len(sub_cues)} baris)")
+
+        # --- audio: volume asli + musik latar / narasi
+        bgm = None
+        if str(p.get("bgm", "")).strip():
+            bgm = clean_path(p["bgm"])
+            if not bgm.is_file():
+                raise ValueError(f"File audio tidak ditemukan: {bgm}")
+        ovol = max(0.0, min(200.0, float(p.get("ovol", 100))))
+        bvol = max(0.0, min(200.0, float(p.get("bvol", 100))))
+        audio = None
+        if bgm or ovol != 100:
+            audio = {"orig": ovol, "bgm": bvol, "duck": bool(p.get("duck")),
+                     "has": has_audio(src), "bgm_file": bool(bgm)}
+            log(f"Audio asli {ovol:.0f}%" + (f", musik/narasi {bvol:.0f}%" if bgm else ""))
+
+        fmt = p.get("fmt") if p.get("fmt") in FORMATS else "orig"
+        if fmt != "orig":
+            log(f"Format output {FORMATS[fmt][0]}x{FORMATS[fmt][1]}")
+
+        vfilter, aout = None, False
+        if wm_file or label_files or sub_cues or audio or fmt != "orig":
+            sw, sh = probe_size(src)
+            vfilter, aout = build_filter(
+                sw, sh, fmt, p.get("fit", "blur"),
                 {"pos": p.get("wmpos", "br"), "size": float(p.get("wmsize", 15)),
                  "op": float(p.get("wmop", 80))} if wm_file else None,
-                {"size": float(p.get("lbsize", 30))} if label_files else None)
+                {"size": float(p.get("lbsize", 30))} if label_files else None,
+                {"size": float(p.get("subsize", 100))} if sub_cues else None,
+                audio)
 
         mode = p.get("mode", "copy")
-        if wm_filter and mode == "copy":
+        if vfilter and mode == "copy":
             mode = "hw"
-            log("Watermark/label butuh re-encode: mode cepat diganti ke mode GPU")
+            log("Format/watermark/label/subtitle/audio butuh re-encode: "
+                "mode cepat diganti ke mode GPU")
 
         preview = bool(p.get("preview"))
         with LOCK:
@@ -347,7 +542,16 @@ def run_job(p):
             log(f"Encoder GPU: {hw_enc}" if hw_enc
                 else "Encoder GPU tidak ditemukan, memakai libx264")
 
-        pad = max(2, len(str(n)))
+        try:
+            first = int(float(p.get("start", 1)))
+        except ValueError:
+            first = 1
+        judul = str(p.get("judul", "")).strip()
+        nametpl = str(p.get("nametpl", "")).strip() or "{nama}_ep{nn}"
+        if "{n}" not in nametpl and "{nn}" not in nametpl:
+            nametpl += "_{nn}"
+        pad = max(2, len(str(first + n - 1)))
+        rows = []
         set_stage("cut", f"Memotong episode 1 dari {n}…", 0.0)
         for i in range(n):
             check_cancel()
@@ -355,7 +559,10 @@ def run_job(p):
             ext = src.suffix if mode == "copy" else ".mp4"
             rlen = min(length, PREVIEW_SEC) if preview else length
             tag = "_pratinjau" if preview else ""
-            out = outdir / f"{src.stem}_ep{i+1:0{pad}d}{tag}{ext}"
+            no = first + i
+            fname = safe_name(fill(nametpl, {"nama": src.stem, "judul": judul or src.stem,
+                                             "n": no, "nn": f"{no:0{pad}d}"}))
+            out = outdir / f"{fname}{tag}{ext}"
 
             base = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                     "-ss", f"{start:.3f}", "-i", str(src)]
@@ -363,10 +570,16 @@ def run_job(p):
                 base += ["-i", str(wm_file)]
             if label_files:
                 base += ["-i", label_files[i]]
+            if sub_cues:
+                lst = os.path.join(sub_dir, f"ep{i}.ffconcat")
+                write_sub_list(lst, sub_cues, start, rlen)
+                base += ["-f", "concat", "-safe", "0", "-i", lst]
+            if audio and audio["bgm_file"]:
+                base += ["-stream_loop", "-1", "-i", str(bgm)]
             base += ["-t", f"{rlen:.3f}"]
-            if wm_filter:
-                base += ["-filter_complex", wm_filter, "-map", "[v]",
-                         "-map", "0:a?", "-pix_fmt", "yuv420p"]
+            if vfilter:
+                base += ["-filter_complex", vfilter, "-map", "[v]",
+                         "-map", "[a]" if aout else "0:a?", "-pix_fmt", "yuv420p"]
             sw = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
                   "-c:a", "aac", "-b:a", "160k"]
             if mode == "copy":
@@ -414,6 +627,25 @@ def run_job(p):
             with LOCK:
                 STATE["done"] = i + 1
             set_frac((i + 1) / n)
+            rows.append({"no": no, "file": out.name, "start": start, "end": start + length})
+
+        if p.get("meta") and not preview:
+            last = first + n - 1
+            link = str(p.get("link", "")).strip()
+            meta = []
+            for r in rows:
+                ctx = {"n": r["no"], "nn": f"{r['no']:0{pad}d}", "total": last,
+                       "judul": judul, "file": r["file"], "link_afiliasi": link,
+                       "ep_berikutnya": r["no"] + 1 if r["no"] < last else ""}
+                cmt = p.get("cmtlast") if r["no"] == last and str(p.get("cmtlast", "")).strip() \
+                    else p.get("cmttpl", "")
+                meta.append({"episode": r["no"], "file": r["file"],
+                             "mulai": hms(r["start"]), "selesai": hms(r["end"]),
+                             "durasi": hms(r["end"] - r["start"]),
+                             "caption": fill(str(p.get("captpl", "")), ctx).strip(),
+                             "komentar_sematan": fill(str(cmt or ""), ctx).strip()})
+            write_metadata(outdir, meta)
+            log("Metadata tersimpan: metadata_upload.csv dan metadata_upload.txt")
 
         log("Selesai.")
         with LOCK:
@@ -437,6 +669,8 @@ def run_job(p):
                 pass
         if label_dir:
             shutil.rmtree(label_dir, ignore_errors=True)
+        if sub_dir:
+            shutil.rmtree(sub_dir, ignore_errors=True)
         with LOCK:
             STATE["running"] = False
             STATE["ended"] = time.time()
@@ -496,7 +730,16 @@ button:disabled,input:disabled,select:disabled{cursor:not-allowed;opacity:.6}
 .ban button{margin-top:9px;display:block}
 details{margin-top:12px}summary{cursor:pointer;color:var(--mut);font-size:13px}
 pre{background:rgba(127,127,127,.12);padding:10px;border-radius:8px;max-height:200px;overflow:auto;font-size:12px;white-space:pre-wrap;margin:8px 0 0}
-#pv,#pvl{display:block;max-height:54px;max-width:100%;margin-top:10px;background:#8a8a8a;border-radius:6px;padding:4px}
+#pv,#pvl,#pvs{display:block;max-height:54px;max-width:100%;margin-top:10px;background:#8a8a8a;border-radius:6px;padding:4px}
+#pvs{max-height:80px}
+textarea{font:inherit;width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;resize:vertical;min-height:64px}
+input[type=range]{width:100%;padding:0;border:0}
+details.grp{margin-top:22px;border:1px solid var(--line);border-radius:12px;padding:0 16px}
+details.grp>summary{font-size:15px;font-weight:600;color:var(--fg);padding:14px 0;list-style-position:outside}
+details.grp[open]>summary{border-bottom:1px solid var(--line)}
+details.grp h3{font-size:13px;letter-spacing:.04em;text-transform:uppercase;color:var(--mut);margin:20px 0 0}
+details.grp>div:last-child{padding-bottom:18px}
+.val{float:right;font-weight:400;color:var(--mut);font-variant-numeric:tabular-nums}
 [hidden]{display:none!important}
 </style>
 <h1>Episode Splitter</h1>
@@ -524,14 +767,14 @@ pre{background:rgba(127,127,127,.12);padding:10px;border-radius:8px;max-height:2
 <div class=hint>Cocok untuk mengecek label dan watermark tanpa menunggu seluruh video. Hasilnya diberi akhiran _pratinjau.</div>
 <div class=hint>Titik potong boleh bergeser maksimal <input id=window type=number value=20 style="width:64px;padding:3px 6px"> detik.</div>
 
-<div class=sec><h2>Label episode</h2>
-<label class=chk style="margin-top:10px"><input id=lbon type=checkbox checked onchange="updateLb()"> Tampilkan label di tengah atas setiap episode</label>
+<div class=sec><h2>Judul hook / label episode</h2>
+<label class=chk style="margin-top:10px"><input id=lbon type=checkbox checked onchange="updateLb()"> Tampilkan judul di tengah atas setiap episode</label>
 <div id=p_lb>
  <div class=pr style="margin-top:10px"><input id=lbtext type=text value="Episode {n}" oninput="previewLb()">
  <input id=lbcolor type=color value="#ffffff" oninput="previewLb()" title="Warna teks"></div>
- <div class=hint>Pakai {n} untuk nomor episode dan {total} untuk nomor terakhir. Contoh: Episode {n}/{total}</div>
+ <div class=hint>Pakai {n} untuk nomor episode dan {total} untuk nomor terakhir. Contoh: Part {n}/{total}</div>
+ <label class=chk><input id=lbbox type=checkbox onchange="previewLb()"> Kotak latar gelap (lebih mudah dibaca di HP)</label>
  <div class=row>
-  <div><label class=t>Mulai dari nomor</label><input id=lbstart type=number value=1 min=0 oninput="previewLb()"></div>
   <div><label class=t>Ukuran (% lebar video)</label><input id=lbsize type=number value=30 min=5 max=80></div>
  </div>
  <img id=pvl alt="Pratinjau label" hidden>
@@ -551,7 +794,7 @@ pre{background:rgba(127,127,127,.12);padding:10px;border-radius:8px;max-height:2
 
 <div id=p_text hidden>
  <label class=t>Teks watermark</label>
- <div class=pr><input id=wmtext type=text placeholder="Contoh: @namakamu" oninput="preview()">
+ <div class=pr><input id=wmtext type=text placeholder="Contoh: nama Facebook Page kamu" oninput="preview()">
  <input id=wmcolor type=color value="#ffffff" oninput="preview()" title="Warna teks"></div>
  <label class=chk><input id=wmbold type=checkbox checked onchange="preview()"> Huruf tebal</label>
  <label class=chk><input id=wmshadow type=checkbox checked onchange="preview()"> Bayangan (agar mudah dibaca)</label>
@@ -570,6 +813,72 @@ pre{background:rgba(127,127,127,.12);padding:10px;border-radius:8px;max-height:2
  <div class=hint>Watermark memerlukan re-encode, jadi mode Cepat otomatis berpindah ke mode GPU.</div>
 </div>
 </div>
+
+<details class=grp id=fbgrp><summary>Pengaturan Facebook &amp; Reels</summary>
+<div>
+ <h3>Format video</h3>
+ <div class=row>
+  <div><label class=t>Rasio</label><select id=fmt onchange="updateFmt()">
+   <option value=orig>Asli (tidak diubah)</option>
+   <option value=9x16>9:16 Reels (1080×1920)</option>
+   <option value=4x5>4:5 Feed (1080×1350)</option>
+   <option value=1x1>1:1 Persegi (1080×1080)</option>
+   <option value=16x9>16:9 Landscape (1920×1080)</option></select></div>
+  <div id=p_fit hidden><label class=t>Jika rasio berbeda</label><select id=fit>
+   <option value=blur>Video utuh + latar blur</option>
+   <option value=fill>Penuhi layar (potong tepi)</option></select></div>
+ </div>
+ <div class=hint>Pada format vertikal, judul dan subtitle otomatis digeser menjauhi area tombol Reels.</div>
+
+ <h3>Audio &amp; narasi</h3>
+ <label class=t>Volume audio asli <span class=val id=ovolv>100%</span></label>
+ <input id=ovol type=range min=0 max=150 step=5 value=100 oninput="$('ovolv').textContent=this.value==0?'Mute':this.value+'%'">
+ <label class=t>Musik latar / voice over <span class=hint>(opsional, diulang bila lebih pendek)</span></label>
+ <div class=pr><input id=bgm type=text placeholder="Pilih file audio, atau tempel path-nya" oninput="updateAud()">
+ <button class="pick sec2" hidden onclick="pick('pick_audio','bgm').then(updateAud)">Pilih&hellip;</button></div>
+ <div id=p_bgm hidden>
+  <label class=t>Volume musik / narasi <span class=val id=bvolv>100%</span></label>
+  <input id=bvol type=range min=0 max=200 step=5 value=100 oninput="$('bvolv').textContent=this.value+'%'">
+  <label class=chk><input id=duck type=checkbox> Kecilkan musik otomatis saat ada suara di video asli</label>
+ </div>
+
+ <h3>Subtitle</h3>
+ <label class=t>File subtitle <span class=hint>(.srt, opsional)</span></label>
+ <div class=pr><input id=srt type=text placeholder="Pilih file .srt, atau tempel path-nya" oninput="updateSub()">
+ <button class="pick sec2" hidden onclick="pick('pick_srt','srt').then(updateSub)">Pilih&hellip;</button></div>
+ <div id=p_sub hidden>
+  <div class=row>
+   <div><label class=t>Ukuran (%)</label><input id=subsize type=number value=100 min=40 max=200></div>
+   <div><label class=t>Warna teks</label><input id=subcolor type=color value="#ffffff" oninput="previewSub()"></div>
+  </div>
+  <label class=chk><input id=subbox type=checkbox checked onchange="previewSub()"> Kotak latar semi-transparan</label>
+  <img id=pvs alt="Pratinjau subtitle">
+ </div>
+
+ <h3>Nama file</h3>
+ <div class=row>
+  <div style="flex:2"><label class=t>Templat nama file</label><input id=nametpl type=text value="{nama}_ep{nn}"></div>
+  <div><label class=t>Nomor pertama</label><input id=lbstart type=number value=1 min=0 oninput="previewLb()"></div>
+ </div>
+ <div class=hint>{nama} = nama video asli, {judul} = judul seri, {nn} = nomor 01, 02…, {n} = nomor 1, 2… Contoh: Ep_{nn}_{judul}</div>
+
+ <h3>Caption &amp; komentar sematan</h3>
+ <label class=chk><input id=meta type=checkbox checked onchange="$('p_meta').hidden=!this.checked"> Buat metadata_upload.csv dan .txt di folder hasil</label>
+ <div id=p_meta>
+  <label class=t>Judul seri</label><input id=judul type=text placeholder="Contoh: Kisah Perjalanan Kami">
+  <label class=t>Templat caption</label>
+  <textarea id=captpl>{judul} | Part {n} dari {total}</textarea>
+  <label class=t>Templat komentar sematan</label>
+  <textarea id=cmttpl>Lanjut ke Part {ep_berikutnya} di postingan berikutnya ya!
+Produk di video: {link_afiliasi}</textarea>
+  <label class=t>Komentar sematan episode terakhir <span class=hint>(opsional)</span></label>
+  <textarea id=cmtlast>Ini part terakhir, terima kasih sudah menonton sampai habis!
+Produk di video: {link_afiliasi}</textarea>
+  <label class=t>Link afiliasi</label><input id=link type=text placeholder="https://…">
+  <div class=hint>Variabel: {judul} {n} {nn} {total} {ep_berikutnya} {link_afiliasi} {file}</div>
+ </div>
+</div>
+</details>
 
 <div class=sec><h2>Hasil</h2>
 <label class=t>Folder output <span class=hint>(opsional)</span></label>
@@ -611,15 +920,65 @@ $('val').addEventListener('input',previewLb);
 window.addEventListener('pywebviewready',()=>document.querySelectorAll('.pick').forEach(b=>b.hidden=false));
 async function pick(fn,id){const v=await pywebview.api[fn]();if(v)$(id).value=v}
 
-function textCanvas(t,color,bold,shadow,fs){
-  const f=(bold?'700 ':'400 ')+fs+'px -apple-system,"Segoe UI",Helvetica,Arial,sans-serif';
+const FONT='-apple-system,"Segoe UI",Helvetica,Arial,sans-serif';
+function rrect(x,X,Y,w,h,r){x.beginPath();if(x.roundRect)x.roundRect(X,Y,w,h,r);else x.rect(X,Y,w,h);x.fill()}
+function textCanvas(t,color,bold,shadow,fs,box){
+  const f=(bold?'700 ':'400 ')+fs+'px '+FONT;
   const m=document.createElement('canvas').getContext('2d'); m.font=f;
-  const w=Math.ceil(m.measureText(t).width),pad=Math.round(fs*.3);
+  const w=Math.ceil(m.measureText(t).width),pad=Math.round(fs*(box?.5:.3));
   const c=document.createElement('canvas'); c.width=w+pad*2; c.height=Math.round(fs*1.6);
-  const x=c.getContext('2d'); x.font=f; x.textBaseline='middle'; x.fillStyle=color;
+  const x=c.getContext('2d');
+  if(box){x.fillStyle='rgba(0,0,0,.6)';rrect(x,0,0,c.width,c.height,fs*.3)}
+  x.font=f; x.textBaseline='middle'; x.fillStyle=color;
   if(shadow){x.shadowColor='rgba(0,0,0,.7)';x.shadowBlur=fs*.1;x.shadowOffsetX=x.shadowOffsetY=fs*.04}
   x.fillText(t,pad,c.height/2);
   return c;
+}
+// Subtitle: kanvas berukuran tetap (wajib sama untuk semua baris), teks rata bawah-tengah
+const SUBW=1080,SUBH=340,SUBFS=50;
+function wrapLines(x,t,maxw){
+  const out=[];
+  for(const para of t.split('\n')){
+    let line='';
+    for(const w of para.split(/\s+/).filter(Boolean)){
+      const test=line?line+' '+w:w;
+      if(line&&x.measureText(test).width>maxw){out.push(line);line=w}else line=test;
+    }
+    if(line)out.push(line);
+  }
+  return out;
+}
+function subCanvas(t){
+  const c=document.createElement('canvas');c.width=SUBW;c.height=SUBH;
+  if(!t) return c;
+  const x=c.getContext('2d'),lh=Math.round(SUBFS*1.35),box=$('subbox').checked;
+  x.font='600 '+SUBFS+'px '+FONT;
+  let lines=wrapLines(x,t,SUBW-100);
+  const maxl=Math.floor((SUBH-10)/lh); if(lines.length>maxl)lines=lines.slice(lines.length-maxl);
+  const y0=SUBH-lines.length*lh-6;
+  x.textAlign='center';x.textBaseline='middle';
+  lines.forEach((l,i)=>{
+    const w=x.measureText(l).width,y=y0+i*lh;
+    if(box){x.shadowColor='transparent';x.fillStyle='rgba(0,0,0,.6)';rrect(x,(SUBW-w)/2-16,y,w+32,lh,10)}
+    else{x.shadowColor='rgba(0,0,0,.9)';x.shadowBlur=6;x.shadowOffsetX=x.shadowOffsetY=2}
+    x.fillStyle=$('subcolor').value;x.fillText(l,SUBW/2,y+lh/2);
+  });
+  return c;
+}
+function previewSub(){$('pvs').src=subCanvas('Contoh subtitle yang mudah dibaca\ndi layar HP').toDataURL('image/png')}
+function updateSub(){$('p_sub').hidden=!$('srt').value.trim();previewSub()}
+function updateAud(){$('p_bgm').hidden=!$('bgm').value.trim()}
+function updateFmt(){$('p_fit').hidden=$('fmt').value=='orig'}
+async function buildSubs(path){
+  const r=await (await fetch('/srt',{method:'POST',body:JSON.stringify({path})})).json();
+  if(r.error) throw new Error(r.error);
+  if(!r.cues.length) throw new Error('File subtitle tidak berisi teks yang bisa dibaca.');
+  const idx={},imgs=[],subs=[];
+  for(const q of r.cues){
+    if(!(q.t in idx)){idx[q.t]=imgs.length;imgs.push(subCanvas(q.t).toDataURL('image/png'))}
+    subs.push({s:q.s,e:q.e,i:idx[q.t]});
+  }
+  return {subs,subimgs:imgs,subblank:subCanvas('').toDataURL('image/png')};
 }
 function renderText(){
   const t=$('wmtext').value.trim(); if(!t) return null;
@@ -628,7 +987,7 @@ function renderText(){
 function preview(){const c=renderText(),i=$('pv');if(c){i.src=c.toDataURL('image/png');i.hidden=false}else i.hidden=true}
 function lbCanvas(i,start,n){
   const t=$('lbtext').value.replace(/\{n\}/g,start+i).replace(/\{total\}/g,start+n-1).trim();
-  return t?textCanvas(t,$('lbcolor').value,true,true,100):null;
+  return t?textCanvas(t,$('lbcolor').value,true,!$('lbbox').checked,100,$('lbbox').checked):null;
 }
 function previewLb(){
   const i=$('pvl'),st=Math.trunc(parseFloat($('lbstart').value)),n=$('by').value=='episodes'?Math.max(1,Math.trunc(parseFloat($('val').value)||30)):30;
@@ -644,7 +1003,7 @@ function updateWm(){
 }
 
 function setBusy(b){
-  document.querySelectorAll('#form input,#form select,#form button').forEach(e=>e.disabled=b);
+  document.querySelectorAll('#form input,#form select,#form button,#form textarea').forEach(e=>e.disabled=b);
   $('go').disabled=b;$('stop').disabled=!b;
   $('go').textContent=b?'Memproses…':'Mulai potong';
   $('form').classList.toggle('busy',b);
@@ -655,7 +1014,11 @@ $('go').onclick=async()=>{
   const wmtype=$('wmtype').value,v=$('val').value,by=$('by').value,lbon=$('lbon').checked;
   const body={path:$('path').value,by,episodes:v,minutes:v,mode:$('mode').value,
     snap:$('snap').checked,preview:$('preview').checked,window:$('window').value,outdir:$('outdir').value,
-    wmtype,wm:$('wm').value,wmpos:$('wmpos').value,wmsize:$('wmsize').value,wmop:$('wmop').value};
+    wmtype,wm:$('wm').value,wmpos:$('wmpos').value,wmsize:$('wmsize').value,wmop:$('wmop').value,
+    fmt:$('fmt').value,fit:$('fit').value,ovol:$('ovol').value,bgm:$('bgm').value,bvol:$('bvol').value,
+    duck:$('duck').checked,subsize:$('subsize').value,start:$('lbstart').value,nametpl:$('nametpl').value,
+    meta:$('meta').checked,judul:$('judul').value,captpl:$('captpl').value,cmttpl:$('cmttpl').value,
+    cmtlast:$('cmtlast').value,link:$('link').value};
   if(!body.path.trim()) return msg('Pilih file video dulu.');
   if(!(parseFloat(v)>0)) return msg('Isi jumlah episode atau menit dengan angka lebih dari 0.');
   if(wmtype=='logo'&&!body.wm.trim()) return msg('Pilih file logo dulu, atau ubah ke "Tanpa watermark".');
@@ -663,6 +1026,7 @@ $('go').onclick=async()=>{
   if(lbon&&!$('lbtext').value.trim()) return msg('Isi teks label episode, atau matikan label episode.');
   setBusy(true);
   try{
+    if($('srt').value.trim()){$('go').textContent='Menyiapkan subtitle…';Object.assign(body,await buildSubs($('srt').value))}
     if(lbon){
       let n=Math.trunc(parseFloat(v));
       if(by=='minutes'){
@@ -718,6 +1082,7 @@ async function poll(){
   if(s.running)setTimeout(poll,600);
 }
 previewLb();
+previewSub();
 poll();
 </script>"""
 
@@ -766,6 +1131,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, json.dumps({"duration": probe_duration(src)}))
             except Exception as e:  # noqa: BLE001
                 return self._send(200, json.dumps({"error": str(e)}))
+        if self.path == "/srt":
+            n = int(self.headers.get("Content-Length", 0))
+            try:
+                src = clean_path(json.loads(self.rfile.read(n) or b"{}").get("path", ""))
+                if not src.is_file():
+                    raise ValueError(f"File subtitle tidak ditemukan: {src}")
+                return self._send(200, json.dumps({"cues": parse_srt(src)}))
+            except Exception as e:  # noqa: BLE001
+                return self._send(200, json.dumps({"error": str(e)}))
         if self.path == "/cancel":
             STATE["cancel"] = True
             p = PROC.get("p")
@@ -809,6 +1183,12 @@ class Api:
 
     def pick_logo(self):
         return self._dlg("OPEN", file_types=("Gambar (*.png;*.jpg;*.jpeg;*.webp)",))
+
+    def pick_audio(self):
+        return self._dlg("OPEN", file_types=("Audio (*.mp3;*.m4a;*.aac;*.wav;*.ogg;*.flac)",))
+
+    def pick_srt(self):
+        return self._dlg("OPEN", file_types=("Subtitle (*.srt)",))
 
     def pick_folder(self):
         return self._dlg("FOLDER")
