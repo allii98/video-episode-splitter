@@ -37,10 +37,23 @@ Ambil dari halaman **[Releases](../../releases)**:
 | macOS Intel | `EpisodeSplitter-mac-intel.zip` |
 | Windows x64 | `EpisodeSplitter-windows-x64.zip` |
 
-Aplikasi belum ditandatangani, jadi sistem mungkin memberi peringatan:
+Aplikasi belum ditandatangani, jadi sistem akan memberi peringatan saat pertama kali dibuka:
 
-- **macOS:** klik kanan aplikasi, pilih **Open**. Atau jalankan `xattr -dr com.apple.quarantine /Applications/EpisodeSplitter.app`.
-- **Windows SmartScreen:** klik **More info**, lalu **Run anyway**.
+- **macOS** ("Apple could not verify..."): klik **Done**, buka **System Settings → Privacy & Security**, gulir ke bagian **Security**, lalu klik **Open Anyway**. Alternatif lewat Terminal: `xattr -dr com.apple.quarantine /Applications/EpisodeSplitter.app`.
+- **Windows SmartScreen**: klik **More info**, lalu **Run anyway**.
+
+### Windows: jendela tidak mau terbuka?
+
+File zip dari internet diberi tanda "diblokir" oleh Windows, dan .NET menolak memuat DLL di dalamnya. Gejalanya pesan *"Failed to resolve Python.Runtime.Loader.Initialize"*. Cara memperbaikinya:
+
+1. **Sebelum di-extract**: klik kanan file zip, pilih **Properties**, centang **Unblock**, klik **OK**, lalu extract ulang.
+2. Atau, kalau sudah terlanjur di-extract, buka PowerShell dan jalankan:
+   ```powershell
+   Get-ChildItem -Recurse "C:\path\ke\EpisodeSplitter-windows-x64" | Unblock-File
+   ```
+3. Pastikan seluruh isi zip sudah di-extract (jangan menjalankan dari dalam zip) dan antivirus tidak mengkarantina file `Python.Runtime.dll`.
+
+Mulai versi terbaru, jika jendela aplikasi gagal dibuat, aplikasi otomatis berpindah ke **browser** dengan fitur yang sama dan tombol **Keluar aplikasi**.
 
 ## Jalankan dari source
 

@@ -25,6 +25,9 @@ from pathlib import Path
 
 PORT = 8800
 PREVIEW_SEC = 15  # durasi pratinjau cepat per episode
+IDLE_EXIT_SEC = int(os.environ.get("EPISODE_IDLE_EXIT", "150"))  # mode cadangan: keluar bila tab ditutup
+MODE = {"fallback": False}
+LAST_PING = {"t": time.time()}
 LOCK = threading.Lock()
 PROC = {"p": None}
 # Windows: jangan munculkan jendela konsol hitam tiap ffmpeg dipanggil
@@ -90,6 +93,7 @@ def snapshot():
         if s["frac"] > 0.02 and ce > 3:
             eta = ce * (1 - s["frac"]) / s["frac"]
     s["eta"] = eta
+    s["fallback"] = MODE["fallback"]
     return s
 
 
@@ -590,8 +594,14 @@ pre{background:rgba(127,127,127,.12);padding:10px;border-radius:8px;max-height:2
  <details><summary>Detail proses</summary><pre id=log></pre></details>
 </div>
 
+<div id=fb hidden style="margin-top:26px;padding-top:14px;border-top:1px solid var(--line)">
+ <div class=hint>Jendela aplikasi tidak bisa dibuka di komputer ini, jadi tampil di browser. Semua fitur tetap sama.</div>
+ <button class=sec2 id=quit style="margin-top:10px">Keluar aplikasi</button>
+</div>
+
 <script>
 const $=id=>document.getElementById(id);
+setInterval(()=>fetch('/ping').catch(()=>{}),5000);
 const fmt=s=>{s=Math.max(0,Math.round(s));const m=Math.floor(s/60),d=s%60;return m?m+' mnt '+d+' dtk':d+' dtk'};
 const msg=t=>{$('msg').textContent=t||''};
 document.getElementById('form').addEventListener('input',()=>msg(''));
@@ -673,9 +683,11 @@ $('go').onclick=async()=>{
   poll();
 };
 $('stop').onclick=()=>{$('stop').disabled=true;$('stop').textContent='Membatalkan…';fetch('/cancel',{method:'POST'})};
+$('quit').onclick=()=>fetch('/quit',{method:'POST'}).finally(()=>{document.body.innerHTML='<p style="padding:40px;font:16px system-ui">Aplikasi sudah ditutup. Kamu boleh menutup tab ini.</p>'});
 $('openf').onclick=()=>fetch('/open_folder',{method:'POST'});
 
 function render(s){
+  $('fb').hidden=!s.fallback;
   setBusy(s.running);
   $('stop').textContent='Batal';
   const show=s.running||!!s.result;
@@ -723,6 +735,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/status":
             return self._send(200, json.dumps(snapshot()))
+        if self.path == "/ping":
+            LAST_PING["t"] = time.time()
+            return self._send(200, "{}")
         if self.path == "/":
             return self._send(200, HTML, "text/html")
         self._send(404, "{}")
@@ -757,6 +772,14 @@ class Handler(BaseHTTPRequestHandler):
             if p and p.poll() is None:
                 p.terminate()
             return self._send(200, "{}")
+        if self.path == "/quit" and MODE["fallback"]:
+            STATE["cancel"] = True
+            pr = PROC.get("p")
+            if pr and pr.poll() is None:
+                pr.terminate()
+            self._send(200, "{}")
+            threading.Timer(0.4, os._exit, (0,)).start()
+            return
         if self.path == "/open_folder":
             d = STATE.get("outdir", "")
             if d and Path(d).is_dir():
@@ -807,9 +830,22 @@ if __name__ == "__main__":
 
     if use_app:
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        webview.create_window("Episode Splitter", url, js_api=Api(),
-                              width=720, height=860)
-        webview.start()
+        try:
+            webview.create_window("Episode Splitter", url, js_api=Api(),
+                                  width=720, height=860)
+            webview.start()
+        except Exception as e:  # noqa: BLE001  (mis. pythonnet/WebView2 gagal di Windows)
+            print(f"Jendela aplikasi gagal ({e}). Beralih ke browser: {url}")
+            MODE["fallback"] = True
+            LAST_PING["t"] = time.time()
+            webbrowser.open(url)
+            try:
+                while True:  # keluar otomatis jika tab ditutup dan tidak sedang memproses
+                    time.sleep(2)
+                    if not STATE["running"] and time.time() - LAST_PING["t"] > IDLE_EXIT_SEC:
+                        break
+            except KeyboardInterrupt:
+                pass
         STATE["cancel"] = True  # jendela ditutup: hentikan proses ffmpeg
         p = PROC.get("p")
         if p and p.poll() is None:
