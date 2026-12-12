@@ -150,32 +150,97 @@ def has_audio(path):
 # Format output: ukuran (lebar, tinggi) tujuan
 FORMATS = {"9x16": (1080, 1920), "4x5": (1080, 1350),
            "1x1": (1080, 1080), "16x9": (1920, 1080)}
+SUB_W, SUB_H = 1080, 340  # ukuran kanvas subtitle dari UI (SUBW/SUBH di JS)
+
+
+def _fit_blur(src, w, h, t):
+    """Video utuh di tengah kotak w x h, sisa area diisi versi blur dari video itu sendiri."""
+    bw, bh = max(16, w // 4 // 2 * 2), max(16, h // 4 // 2 * 2)
+    return (f"{src}split[{t}a][{t}b];"
+            f"[{t}a]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
+            f"boxblur=10:2,scale={w}:{h},setsar=1[{t}bg];"
+            f"[{t}b]scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            f"setsar=1[{t}fg];[{t}bg][{t}fg]overlay=(W-w)/2:(H-h)/2")
+
+
+def _fill(src, w, h):
+    """Penuhi kotak w x h, tepi yang berlebih dipotong."""
+    return f"{src}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
+
+
+def input_order(wm=None, label=None, sub=None, face=None, bgm=False):
+    """Indeks input ffmpeg. HARUS sama dengan urutan -i di run_job: 0=video, lalu
+    watermark, label, subtitle, kamera, masker bulat, bingkai bulat, BGM (hanya yang aktif)."""
+    circle = bool(face) and face["layout"] != "split" and face["shape"] == "circle"
+    idx, k = {}, 1
+    for key, on in (("wm", wm), ("label", label), ("sub", sub), ("face", face),
+                    ("mask", circle), ("ring", circle and face["border"]), ("bgm", bgm)):
+        if on:
+            idx[key], k = k, k + 1
+    return idx
 
 
 def build_filter(src_w, src_h, fmt="orig", fit="blur", wm=None, label=None,
-                 sub=None, audio=None):
-    """Susun filter_complex. Urutan input HARUS sama dengan run_job:
-    0=video, lalu watermark, label, subtitle (concat), BGM, masing-masing hanya jika ada.
+                 sub=None, audio=None, face=None):
+    """Susun filter_complex. Indeks input mengikuti input_order().
     wm: {"pos","size","op"}. label: {"size"} (tengah atas). sub: {"size"}.
     audio: {"orig","bgm","duck","has","bgm_file"}.
+    face: {"layout": tl/tr/bl/br/split, "shape": rect/circle, "size", "border",
+           "delay" (detik kamera mulai setelah awal episode), "audio", "vol", "duck"}.
     Hasil: (filter, audio_diubah). Video keluar di [v], audio di [a] jika audio_diubah."""
-    chains, cur, idx = [], "[0:v]", 1
+    I = input_order(wm, label, sub, face, bool(audio and audio["bgm_file"]))
+    chains, cur = [], "[0:v]"
     W, H = FORMATS.get(fmt, (src_w, src_h))
     portrait = H > W * 1.2
+    d = face["delay"] if face else 0.0
 
-    if fmt in FORMATS:
-        if fit == "fill":
-            chains.append(f"{cur}scale={W}:{H}:force_original_aspect_ratio=increase,"
-                          f"crop={W}:{H},setsar=1[f0]")
-        else:  # utuh di tengah, sisa area diisi versi blur dari video itu sendiri
-            bw, bh = W // 4 // 2 * 2, H // 4 // 2 * 2
-            chains.append(
-                f"{cur}split[s0][s1];"
-                f"[s0]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
-                f"boxblur=10:2,scale={W}:{H},setsar=1[bg];"
-                f"[s1]scale={W}:{H}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-                f"setsar=1[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2[f0]")
+    if face and face["layout"] == "split":
+        # layar terbagi: video utama di atas (atau kiri), kamera di bawah (atau kanan)
+        fv = f"[{I['face']}:v]" + (f"tpad=start_duration={d:.3f}:color=black," if d > 0 else "")
+        if H >= W:
+            h1 = H // 2 // 2 * 2
+            chains.append(_fit_blur(cur, W, h1, "m") + "[p1]")
+            chains.append(_fill(fv, W, H - h1) + "[p2]")
+            chains.append("[p1][p2]vstack[f0]")
+        else:
+            w1 = W // 2 // 2 * 2
+            chains.append(_fit_blur(cur, w1, H, "m") + "[p1]")
+            chains.append(_fill(fv, W - w1, H) + "[p2]")
+            chains.append("[p1][p2]hstack[f0]")
         cur = "[f0]"
+    elif fmt in FORMATS:
+        chains.append((_fill(cur, W, H) if fit == "fill" else _fit_blur(cur, W, H, "f")) + "[f0]")
+        cur = "[f0]"
+
+    if face and face["layout"] != "split":
+        pw = max(32, int(W * face["size"] / 100) // 2 * 2)
+        fv = f"[{I['face']}:v]setpts=PTS-STARTPTS+{d:.3f}/TB,"
+        if face["shape"] == "circle":
+            chains.append(f"{fv}scale={pw}:{pw}:force_original_aspect_ratio=increase,"
+                          f"crop={pw}:{pw},format=yuva420p[fc];"
+                          f"[{I['mask']}:v]scale={pw}:{pw},format=gray[fm];[fc][fm]alphamerge[pip]")
+            if face["border"]:
+                chains.append(f"[{I['ring']}:v]scale={pw}:{pw},format=rgba[rg];"
+                              f"[pip][rg]overlay=0:0:format=auto[pipr]")
+                pip = "[pipr]"
+            else:
+                pip = "[pip]"
+        else:
+            b = max(2, int(W * 0.004) // 2 * 2) if face["border"] else 0
+            chains.append(f"{fv}scale={pw}:-2"
+                          + (f",pad=iw+{2 * b}:ih+{2 * b}:{b}:{b}:color=white" if b else "")
+                          + "[pip]")
+            pip = "[pip]"
+        m = max(8, int(W * 0.03))
+        # video vertikal: jauhi tombol Reels di atas dan caption di bawah
+        mt, mb = (int(H * 0.09), int(H * 0.12)) if portrait else (m, m)
+        if sub:  # kamera di pojok bawah naik ke atas area subtitle
+            sw = max(16, int(min(W, H) * sub["size"] / 100) // 2 * 2)
+            mb = (int(H * 0.2) if portrait else int(H * 0.05)) + sw * SUB_H // SUB_W
+        xy = {"tl": f"{m}:{mt}", "tr": f"W-w-{m}:{mt}",
+              "bl": f"{m}:H-h-{mb}"}.get(face["layout"], f"W-w-{m}:H-h-{mb}")
+        chains.append(f"{cur}{pip}overlay={xy}:eof_action=pass:format=auto[f1]")
+        cur = "[f1]"
 
     if wm:
         w = max(16, int(W * wm["size"] / 100) // 2 * 2)
@@ -186,50 +251,100 @@ def build_filter(src_w, src_h, fmt="orig", fit="blur", wm=None, label=None,
             "c": "(W-w)/2:(H-h)/2",
         }.get(wm["pos"], f"W-w-{m}:H-h-{m}")
         alpha = min(1.0, max(0.05, wm["op"] / 100))
-        chains.append(f"[{idx}:v]scale={w}:-1,format=rgba,colorchannelmixer=aa={alpha:.2f}[wm];"
+        chains.append(f"[{I['wm']}:v]scale={w}:-1,format=rgba,colorchannelmixer=aa={alpha:.2f}[wm];"
                       f"{cur}[wm]overlay={xy}:format=auto[o1]")
-        cur, idx = "[o1]", idx + 1
+        cur = "[o1]"
     if label:
         w = max(16, int(W * label["size"] / 100) // 2 * 2)
         # video vertikal: turunkan sedikit agar tidak tertutup tombol Reels di atas
         m = int(H * 0.09) if portrait else max(8, int(W * 0.03))
-        chains.append(f"[{idx}:v]scale={w}:-1,format=rgba[lb];"
+        chains.append(f"[{I['label']}:v]scale={w}:-1,format=rgba[lb];"
                       f"{cur}[lb]overlay=(W-w)/2:{m}:format=auto[o2]")
-        cur, idx = "[o2]", idx + 1
+        cur = "[o2]"
     if sub:
         w = max(16, int(min(W, H) * sub["size"] / 100) // 2 * 2)
         # video vertikal: naikkan agar tidak tertutup caption & tombol Reels di bawah
         m = int(H * 0.2) if portrait else int(H * 0.05)
-        chains.append(f"[{idx}:v]scale={w}:-1,format=rgba[sb];"
+        chains.append(f"[{I['sub']}:v]scale={w}:-1,format=rgba[sb];"
                       f"{cur}[sb]overlay=(W-w)/2:H-h-{m}:format=auto[o3]")
-        cur, idx = "[o3]", idx + 1
+        cur = "[o3]"
     chains.append(f"{cur}null[v]")
 
     aout = False
     if audio:
         norm = "aformat=sample_rates=48000:channel_layouts=stereo"
-        ov, bv = audio["orig"] / 100, audio["bgm"] / 100
-        orig = audio["has"] and ov > 0
+        src = {}  # sumber audio yang dicampur: o=asli, f=suara kamera, b=musik/narasi
+        if audio["has"] and audio["orig"] > 0:
+            chains.append(f"[0:a]volume={audio['orig'] / 100:.2f},{norm}[ao]")
+            src["o"] = "[ao]"
+        if face and face["audio"]:
+            dl = f"adelay=delays={int(d * 1000)}:all=1," if d > 0 else ""
+            chains.append(f"[{I['face']}:a]asetpts=PTS-STARTPTS,{dl}"
+                          f"volume={face['vol'] / 100:.2f},{norm}[af]")
+            src["f"] = "[af]"
         if audio["bgm_file"]:
-            chains.append(f"[{idx}:a]volume={bv:.2f},{norm}[bgm]")
-            if orig:
-                if audio["duck"]:  # BGM mengecil otomatis saat audio asli berbunyi
-                    chains.append(f"[0:a]volume={ov:.2f},{norm},asplit[or][sc]")
-                    chains.append("[bgm][sc]sidechaincompress=threshold=0.03:ratio=8:"
-                                  "attack=20:release=400[bgd]")
-                    bg = "[bgd]"
-                else:
-                    chains.append(f"[0:a]volume={ov:.2f},{norm}[or]")
-                    bg = "[bgm]"
-                chains.append(f"[or]{bg}amix=inputs=2:duration=first:"
-                              f"dropout_transition=0:normalize=0[a]")
-            else:
-                chains.append("[bgm]anull[a]")
+            chains.append(f"[{I['bgm']}:a]volume={audio['bgm'] / 100:.2f},{norm}[ab]")
+            src["b"] = "[ab]"
+        if audio["duck"] and "o" in src and "b" in src:
+            # musik mengecil otomatis saat audio asli berbunyi
+            chains.append("[ao]asplit[ao1][sco];[ab][sco]sidechaincompress=threshold=0.03:"
+                          "ratio=8:attack=20:release=400[ab1]")
+            src["o"], src["b"] = "[ao1]", "[ab1]"
+        others = [k for k in ("o", "b") if k in src]
+        if face and face["audio"] and face["duck"] and others:
+            # audio asli & musik mengecil otomatis saat kamu bicara
+            keys = "".join(f"[kf{k}]" for k in others)
+            chains.append(f"[af]asplit={len(others) + 1}[af1]{keys}")
+            src["f"] = "[af1]"
+            for k in others:
+                chains.append(f"{src[k]}[kf{k}]sidechaincompress=threshold=0.02:ratio=10:"
+                              f"attack=15:release=500[{k}d]")
+                src[k] = f"[{k}d]"
+        ins = list(src.values())
+        if len(ins) > 1:
+            chains.append("".join(ins) + f"amix=inputs={len(ins)}:duration=longest:"
+                          f"dropout_transition=0:normalize=0[a]")
+            aout = True
+        elif ins:
+            chains.append(f"{ins[0]}anull[a]")
             aout = True
         elif audio["has"]:
-            chains.append(f"[0:a]volume={ov:.2f}[a]")
+            chains.append("[0:a]volume=0[a]")
             aout = True
     return ";".join(chains), aout
+
+
+def write_png(path, size, channels, fn):
+    """PNG sederhana tanpa Pillow. fn(x, y) -> tuple byte sebanyak channels (1=abu, 4=RGBA)."""
+    import struct
+    import zlib
+    rows = bytearray()
+    for y in range(size):
+        rows.append(0)
+        for x in range(size):
+            rows.extend(fn(x, y))
+
+    def chunk(t, data):
+        return struct.pack(">I", len(data)) + t + data + struct.pack(">I", zlib.crc32(t + data) & 0xFFFFFFFF)
+
+    ctype = {1: 0, 4: 6}[channels]
+    Path(path).write_bytes(b"\x89PNG\r\n\x1a\n"
+                           + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, ctype, 0, 0, 0))
+                           + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b""))
+
+
+def make_circle_pngs(folder, size=320):
+    """mask.png (lingkaran untuk alphamerge) dan ring.png (bingkai putih), tepi halus."""
+    c, r, t = (size - 1) / 2, size / 2, size * 0.035
+
+    def edge(v):
+        return max(0, min(255, int(v * 255)))
+
+    write_png(os.path.join(folder, "mask.png"), size, 1,
+              lambda x, y: (edge(r - math.hypot(x - c, y - c)),))
+    write_png(os.path.join(folder, "ring.png"), size, 4,
+              lambda x, y: (255, 255, 255, edge(min(r - (dd := math.hypot(x - c, y - c)),
+                                                    dd - (r - t) + 1))))
 
 
 # ---------------------------------------------------------------- subtitle & nama
@@ -390,6 +505,7 @@ def run_job(p):
     tmp_png = None
     label_dir = None
     sub_dir = None
+    face_dir = None
     out = None
     try:
         set_stage("prepare", "Memeriksa video…")
@@ -467,33 +583,60 @@ def run_job(p):
             bgm = clean_path(p["bgm"])
             if not bgm.is_file():
                 raise ValueError(f"File audio tidak ditemukan: {bgm}")
+        # --- kamera wajah (picture-in-picture): rekaman diri sendiri untuk ulasan / reaksi
+        face_file, face = None, None
+        if str(p.get("face", "")).strip():
+            face_file = clean_path(p["face"])
+            if not face_file.is_file():
+                raise ValueError(f"File kamera wajah tidak ditemukan: {face_file}")
+            face_dur = probe_duration(face_file)
+            fvol = max(0.0, min(200.0, float(p.get("fvol", 100))))
+            layout = p.get("facelayout") if p.get("facelayout") in \
+                ("tl", "tr", "bl", "br", "split") else "br"
+            face = {"layout": layout,
+                    "shape": "circle" if p.get("faceshape") == "circle" else "rect",
+                    "size": max(10.0, min(60.0, float(p.get("facesize", 30)))),
+                    "border": bool(p.get("faceborder")),
+                    "audio": fvol > 0 and has_audio(face_file), "vol": fvol,
+                    "duck": bool(p.get("faceduck")), "delay": 0.0}
+            face_at = float(p.get("facestart", 0) or 0)  # detik video utama saat kamera mulai
+            log(f"Kamera wajah aktif ({face_dur/60:.1f} menit, mulai di detik {face_at:g} video)")
+            if face["layout"] != "split" and face["shape"] == "circle":
+                face_dir = tempfile.mkdtemp(prefix="epface_")
+                make_circle_pngs(face_dir)
+
         ovol = max(0.0, min(200.0, float(p.get("ovol", 100))))
         bvol = max(0.0, min(200.0, float(p.get("bvol", 100))))
         audio = None
-        if bgm or ovol != 100:
+        if bgm or ovol != 100 or (face and face["audio"]):
             audio = {"orig": ovol, "bgm": bvol, "duck": bool(p.get("duck")),
                      "has": has_audio(src), "bgm_file": bool(bgm)}
-            log(f"Audio asli {ovol:.0f}%" + (f", musik/narasi {bvol:.0f}%" if bgm else ""))
+            log(f"Audio asli {ovol:.0f}%" + (f", musik/narasi {bvol:.0f}%" if bgm else "")
+                + (f", suara kamera {face['vol']:.0f}%" if face and face["audio"] else ""))
 
         fmt = p.get("fmt") if p.get("fmt") in FORMATS else "orig"
         if fmt != "orig":
             log(f"Format output {FORMATS[fmt][0]}x{FORMATS[fmt][1]}")
 
-        vfilter, aout = None, False
-        if wm_file or label_files or sub_cues or audio or fmt != "orig":
-            sw, sh = probe_size(src)
-            vfilter, aout = build_filter(
-                sw, sh, fmt, p.get("fit", "blur"),
+        reencode = bool(wm_file or label_files or sub_cues or audio or face or fmt != "orig")
+        src_w = src_h = 0
+        if reencode:
+            src_w, src_h = probe_size(src)
+
+        def make_filter(face_ep):
+            """filter_complex untuk satu episode (posisi kamera bisa berbeda tiap episode)."""
+            return build_filter(
+                src_w, src_h, fmt, p.get("fit", "blur"),
                 {"pos": p.get("wmpos", "br"), "size": float(p.get("wmsize", 15)),
                  "op": float(p.get("wmop", 80))} if wm_file else None,
                 {"size": float(p.get("lbsize", 30))} if label_files else None,
                 {"size": float(p.get("subsize", 100))} if sub_cues else None,
-                audio)
+                audio, face_ep)
 
         mode = p.get("mode", "copy")
-        if vfilter and mode == "copy":
+        if reencode and mode == "copy":
             mode = "hw"
-            log("Format/watermark/label/subtitle/audio butuh re-encode: "
+            log("Format/watermark/label/subtitle/audio/kamera butuh re-encode: "
                 "mode cepat diganti ke mode GPU")
 
         preview = bool(p.get("preview"))
@@ -574,21 +717,37 @@ def run_job(p):
                 lst = os.path.join(sub_dir, f"ep{i}.ffconcat")
                 write_sub_list(lst, sub_cues, start, rlen)
                 base += ["-f", "concat", "-safe", "0", "-i", lst]
+            # kamera: bagian rekaman yang sejajar dengan episode ini (bisa mulai di tengah)
+            face_ep = None
+            if face:
+                off = start - face_at
+                face_ss, delay = (off, 0.0) if off >= 0 else (0.0, -off)
+                if face_ss < face_dur - 0.05 and delay < rlen - 0.05:
+                    face_ep = dict(face, delay=delay)
+                    base += ["-ss", f"{face_ss:.3f}", "-i", str(face_file)]
+                    I = input_order(face=face_ep)
+                    if "mask" in I:
+                        base += ["-i", os.path.join(face_dir, "mask.png")]
+                    if "ring" in I:
+                        base += ["-i", os.path.join(face_dir, "ring.png")]
+                else:
+                    log(f"Episode {i+1}: di luar rekaman kamera, tanpa kamera wajah")
             if audio and audio["bgm_file"]:
                 base += ["-stream_loop", "-1", "-i", str(bgm)]
             base += ["-t", f"{rlen:.3f}"]
-            if vfilter:
+            if reencode:
+                vfilter, aout = make_filter(face_ep)
                 base += ["-filter_complex", vfilter, "-map", "[v]",
                          "-map", "[a]" if aout else "0:a?", "-pix_fmt", "yuv420p"]
-            sw = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-                  "-c:a", "aac", "-b:a", "160k"]
+            enc_sw = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                      "-c:a", "aac", "-b:a", "160k"]
             if mode == "copy":
                 attempts = [["-c", "copy", "-avoid_negative_ts", "make_zero"]]
             elif mode == "hw" and hw_enc:
                 attempts = [["-c:v", hw_enc, "-b:v", "6M",
-                             "-c:a", "aac", "-b:a", "160k"], sw]
+                             "-c:a", "aac", "-b:a", "160k"], enc_sw]
             else:
-                attempts = [sw]
+                attempts = [enc_sw]
 
             log(f"Episode {i+1}/{n}: {cuts[i]/60:.1f}m - {cuts[i+1]/60:.1f}m")
             set_stage("cut", f"Memotong episode {i+1} dari {n}…", i / n)
@@ -669,8 +828,9 @@ def run_job(p):
                 pass
         if label_dir:
             shutil.rmtree(label_dir, ignore_errors=True)
-        if sub_dir:
-            shutil.rmtree(sub_dir, ignore_errors=True)
+        for d in (sub_dir, face_dir):
+            if d:
+                shutil.rmtree(d, ignore_errors=True)
         with LOCK:
             STATE["running"] = False
             STATE["ended"] = time.time()
@@ -816,6 +976,30 @@ details.grp>div:last-child{padding-bottom:18px}
 
 <details class=grp id=fbgrp><summary>Pengaturan Facebook &amp; Reels</summary>
 <div>
+ <h3>Kamera wajah (picture-in-picture)</h3>
+ <label class=t>Rekaman kamera <span class=hint>(opsional, untuk ulasan / reaksi)</span></label>
+ <div class=pr><input id=face type=text placeholder="Pilih video rekaman dirimu, atau tempel path-nya" oninput="updateFace()">
+ <button class="pick sec2" hidden onclick="pick('pick_file','face').then(updateFace)">Pilih&hellip;</button></div>
+ <div id=p_face hidden>
+  <div class=row>
+   <div><label class=t>Tata letak</label><select id=facelayout onchange="updateFace()">
+    <option value=br>Pojok kanan bawah</option><option value=bl>Pojok kiri bawah</option>
+    <option value=tr>Pojok kanan atas</option><option value=tl>Pojok kiri atas</option>
+    <option value=split>Layar terbagi (video &amp; kamera)</option></select></div>
+   <div id=p_faceshape><label class=t>Bentuk</label><select id=faceshape>
+    <option value=circle>Bulat</option><option value=rect>Kotak</option></select></div>
+   <div id=p_facesize><label class=t>Ukuran (% lebar)</label><input id=facesize type=number value=30 min=10 max=60></div>
+  </div>
+  <label class=chk id=p_faceborder><input id=faceborder type=checkbox checked> Bingkai putih</label>
+  <div class=hint id=h_split hidden>Vertikal: video di atas, kamera di bawah. Landscape: video di kiri, kamera di kanan.</div>
+  <label class=t>Kamera mulai di detik ke- (video utama)</label>
+  <input id=facestart type=number value=0 step=any>
+  <div class=hint>Isi 0 jika rekaman kamera dimulai bersamaan dengan video. Jika kamera mulai saat video di menit 2, isi 120. Setiap episode otomatis memakai bagian rekaman kamera yang sesuai.</div>
+  <label class=t>Volume suara kamera <span class=val id=fvolv>100%</span></label>
+  <input id=fvol type=range min=0 max=200 step=5 value=100 oninput="$('fvolv').textContent=this.value==0?'Mute':this.value+'%'">
+  <label class=chk><input id=faceduck type=checkbox checked> Kecilkan audio video &amp; musik otomatis saat kamu bicara</label>
+ </div>
+
  <h3>Format video</h3>
  <div class=row>
   <div><label class=t>Rasio</label><select id=fmt onchange="updateFmt()">
@@ -969,6 +1153,12 @@ function previewSub(){$('pvs').src=subCanvas('Contoh subtitle yang mudah dibaca\
 function updateSub(){$('p_sub').hidden=!$('srt').value.trim();previewSub()}
 function updateAud(){$('p_bgm').hidden=!$('bgm').value.trim()}
 function updateFmt(){$('p_fit').hidden=$('fmt').value=='orig'}
+function updateFace(){
+  $('p_face').hidden=!$('face').value.trim();
+  const sp=$('facelayout').value=='split';
+  ['p_faceshape','p_facesize','p_faceborder'].forEach(id=>$(id).hidden=sp);
+  $('h_split').hidden=!sp;
+}
 async function buildSubs(path){
   const r=await (await fetch('/srt',{method:'POST',body:JSON.stringify({path})})).json();
   if(r.error) throw new Error(r.error);
@@ -1018,7 +1208,10 @@ $('go').onclick=async()=>{
     fmt:$('fmt').value,fit:$('fit').value,ovol:$('ovol').value,bgm:$('bgm').value,bvol:$('bvol').value,
     duck:$('duck').checked,subsize:$('subsize').value,start:$('lbstart').value,nametpl:$('nametpl').value,
     meta:$('meta').checked,judul:$('judul').value,captpl:$('captpl').value,cmttpl:$('cmttpl').value,
-    cmtlast:$('cmtlast').value,link:$('link').value};
+    cmtlast:$('cmtlast').value,link:$('link').value,
+    face:$('face').value,facelayout:$('facelayout').value,faceshape:$('faceshape').value,
+    facesize:$('facesize').value,faceborder:$('faceborder').checked,facestart:$('facestart').value,
+    fvol:$('fvol').value,faceduck:$('faceduck').checked};
   if(!body.path.trim()) return msg('Pilih file video dulu.');
   if(!(parseFloat(v)>0)) return msg('Isi jumlah episode atau menit dengan angka lebih dari 0.');
   if(wmtype=='logo'&&!body.wm.trim()) return msg('Pilih file logo dulu, atau ubah ke "Tanpa watermark".');
