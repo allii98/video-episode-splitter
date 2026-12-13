@@ -405,7 +405,7 @@ def fill(tpl, ctx):
 
 def safe_name(s):
     s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", s).strip().strip(".")
-    return s[:150] or "episode"
+    return s[:150] or "part"
 
 
 def hms(sec):
@@ -416,14 +416,14 @@ def hms(sec):
 def write_metadata(outdir, rows):
     """metadata_upload.csv (UTF-8 BOM agar terbaca Excel) dan metadata_upload.txt."""
     import csv
-    keys = ["episode", "file", "mulai", "selesai", "durasi", "caption", "komentar_sematan"]
+    keys = ["part", "file", "mulai", "selesai", "durasi", "caption", "komentar_sematan"]
     with open(outdir / "metadata_upload.csv", "w", newline="", encoding="utf-8-sig") as f:
         wr = csv.DictWriter(f, fieldnames=keys)
         wr.writeheader()
         wr.writerows(rows)
     parts = []
     for r in rows:
-        parts.append(f"===== EPISODE {r['episode']} =====\n"
+        parts.append(f"===== PART {r['part']} =====\n"
                      f"File   : {r['file']}\n"
                      f"Bagian : {r['mulai']} - {r['selesai']} ({r['durasi']})\n\n"
                      f"[CAPTION]\n{r['caption']}\n\n"
@@ -521,7 +521,7 @@ def run_job(p):
             n = max(1, math.ceil(dur / (float(p["minutes"]) * 60)))
         else:
             n = max(1, int(float(p["episodes"])))
-        log(f"Durasi {dur/60:.1f} menit -> {n} episode")
+        log(f"Durasi {dur/60:.1f} menit -> {n} part")
 
         # --- watermark: logo (file gambar) atau teks (PNG dari jendela aplikasi)
         wmtype = p.get("wmtype") or ("logo" if str(p.get("wm", "")).strip() else "none")
@@ -544,17 +544,17 @@ def run_job(p):
         labels = p.get("labels") or []
         if labels:
             if len(labels) != n:
-                raise ValueError("Jumlah label tidak sama dengan jumlah episode")
+                raise ValueError("Jumlah label tidak sama dengan jumlah part")
             label_dir = tempfile.mkdtemp(prefix="eplabel_")
             for i, d in enumerate(labels):
                 raw = decode_png(d)
                 if not raw:
-                    raise ValueError("Gambar label episode tidak valid")
+                    raise ValueError("Gambar label part tidak valid")
                 fp = os.path.join(label_dir, f"l{i}.png")
                 with open(fp, "wb") as f:
                     f.write(raw)
                 label_files.append(fp)
-            log(f"Label episode aktif ({n} gambar)")
+            log(f"Label part aktif ({n} gambar)")
 
         # --- subtitle: satu PNG per teks unik (dibuat di jendela aplikasi)
         sub_cues = []
@@ -643,7 +643,7 @@ def run_job(p):
         with LOCK:
             STATE["preview"] = preview
         if preview:
-            log(f"Pratinjau cepat: hanya {PREVIEW_SEC} detik pertama tiap episode")
+            log(f"Pratinjau cepat: hanya {PREVIEW_SEC} detik pertama tiap part")
 
         # --- analisis titik potong
         silences = []
@@ -668,12 +668,12 @@ def run_job(p):
                 uniq.append(dur)
                 cuts = uniq
                 if len(cuts) - 1 != n:
-                    log(f"Keyframe jarang, jumlah episode menjadi {len(cuts) - 1}")
+                    log(f"Keyframe jarang, jumlah part menjadi {len(cuts) - 1}")
                     n = len(cuts) - 1
         check_cancel()
 
         outdir = clean_path(p["outdir"]) if str(p.get("outdir", "")).strip() \
-            else src.parent / f"{src.stem}_episodes"
+            else src.parent / f"{src.stem}_parts"
         outdir.mkdir(parents=True, exist_ok=True)
         with LOCK:
             STATE["outdir"] = str(outdir)
@@ -690,12 +690,12 @@ def run_job(p):
         except ValueError:
             first = 1
         judul = str(p.get("judul", "")).strip()
-        nametpl = str(p.get("nametpl", "")).strip() or "{nama}_ep{nn}"
+        nametpl = str(p.get("nametpl", "")).strip() or "{nama}_part{nn}"
         if "{n}" not in nametpl and "{nn}" not in nametpl:
             nametpl += "_{nn}"
         pad = max(2, len(str(first + n - 1)))
         rows = []
-        set_stage("cut", f"Memotong episode 1 dari {n}…", 0.0)
+        set_stage("cut", f"Memotong part 1 dari {n}…", 0.0)
         for i in range(n):
             check_cancel()
             start, length = cuts[i], cuts[i + 1] - cuts[i]
@@ -731,7 +731,7 @@ def run_job(p):
                     if "ring" in I:
                         base += ["-i", os.path.join(face_dir, "ring.png")]
                 else:
-                    log(f"Episode {i+1}: di luar rekaman kamera, tanpa kamera wajah")
+                    log(f"Part {i+1}: di luar rekaman kamera, tanpa kamera wajah")
             if audio and audio["bgm_file"]:
                 base += ["-stream_loop", "-1", "-i", str(bgm)]
             base += ["-t", f"{rlen:.3f}"]
@@ -749,8 +749,8 @@ def run_job(p):
             else:
                 attempts = [enc_sw]
 
-            log(f"Episode {i+1}/{n}: {cuts[i]/60:.1f}m - {cuts[i+1]/60:.1f}m")
-            set_stage("cut", f"Memotong episode {i+1} dari {n}…", i / n)
+            log(f"Part {i+1}/{n}: {cuts[i]/60:.1f}m - {cuts[i+1]/60:.1f}m")
+            set_stage("cut", f"Memotong part {i+1} dari {n}…", i / n)
             tail = []
             for a, args in enumerate(attempts):
                 tail = []
@@ -782,7 +782,7 @@ def run_job(p):
                     set_frac(i / n)
             else:
                 raise RuntimeError(
-                    f"ffmpeg gagal di episode {i+1}: {' '.join(tail[-3:])[-300:]}")
+                    f"ffmpeg gagal di part {i+1}: {' '.join(tail[-3:])[-300:]}")
             with LOCK:
                 STATE["done"] = i + 1
             set_frac((i + 1) / n)
@@ -798,7 +798,7 @@ def run_job(p):
                        "ep_berikutnya": r["no"] + 1 if r["no"] < last else ""}
                 cmt = p.get("cmtlast") if r["no"] == last and str(p.get("cmtlast", "")).strip() \
                     else p.get("cmttpl", "")
-                meta.append({"episode": r["no"], "file": r["file"],
+                meta.append({"part": r["no"], "file": r["file"],
                              "mulai": hms(r["start"]), "selesai": hms(r["end"]),
                              "durasi": hms(r["end"] - r["start"]),
                              "caption": fill(str(p.get("captpl", "")), ctx).strip(),
@@ -903,7 +903,7 @@ details.grp>div:last-child{padding-bottom:18px}
 [hidden]{display:none!important}
 </style>
 <h1>Episode Splitter</h1>
-<p class=lead>Bagi video panjang jadi beberapa episode, lengkap dengan watermark.</p>
+<p class=lead>Bagi video panjang jadi beberapa part, lengkap dengan watermark.</p>
 
 <div id=form>
 <label class=t>Video</label>
@@ -912,7 +912,7 @@ details.grp>div:last-child{padding-bottom:18px}
 
 <div class=row>
  <div><label class=t>Bagi berdasarkan</label>
-  <select id=by><option value=episodes>Jumlah episode</option><option value=minutes>Menit per episode</option></select></div>
+  <select id=by><option value=episodes>Jumlah part</option><option value=minutes>Menit per part</option></select></div>
  <div><label class=t id=vl>Jumlah</label><input id=val type=number value=30 min=1 step=any></div>
 </div>
 
@@ -923,16 +923,16 @@ details.grp>div:last-child{padding-bottom:18px}
  <option value=enc>Presisi (CPU, paling lambat)</option>
 </select>
 <label class=chk><input id=snap type=checkbox checked> Potong di jeda hening terdekat (dialog tidak terpotong)</label>
-<label class=chk><input id=preview type=checkbox> Pratinjau cepat: hanya 15 detik pertama tiap episode</label>
+<label class=chk><input id=preview type=checkbox> Pratinjau cepat: hanya 15 detik pertama tiap part</label>
 <div class=hint>Cocok untuk mengecek label dan watermark tanpa menunggu seluruh video. Hasilnya diberi akhiran _pratinjau.</div>
 <div class=hint>Titik potong boleh bergeser maksimal <input id=window type=number value=20 style="width:64px;padding:3px 6px"> detik.</div>
 
-<div class=sec><h2>Judul hook / label episode</h2>
-<label class=chk style="margin-top:10px"><input id=lbon type=checkbox checked onchange="updateLb()"> Tampilkan judul di tengah atas setiap episode</label>
+<div class=sec><h2>Judul hook / label part</h2>
+<label class=chk style="margin-top:10px"><input id=lbon type=checkbox checked onchange="updateLb()"> Tampilkan judul di tengah atas setiap part</label>
 <div id=p_lb>
  <div class=pr style="margin-top:10px"><input id=lbtext type=text value="Part {n}" oninput="previewLb()">
  <input id=lbcolor type=color value="#ffffff" oninput="previewLb()" title="Warna teks"></div>
- <div class=hint>Pakai {n} untuk nomor episode dan {total} untuk nomor terakhir. Contoh: Part {n}/{total}</div>
+ <div class=hint>Pakai {n} untuk nomor part dan {total} untuk nomor terakhir. Contoh: Part {n}/{total}</div>
  <label class=chk><input id=lbbox type=checkbox onchange="previewLb()"> Kotak latar gelap (lebih mudah dibaca di HP)</label>
  <div class=row>
   <div><label class=t>Ukuran (% lebar video)</label><input id=lbsize type=number value=30 min=5 max=80></div>
@@ -994,7 +994,7 @@ details.grp>div:last-child{padding-bottom:18px}
   <div class=hint id=h_split hidden>Vertikal: video di atas, kamera di bawah. Landscape: video di kiri, kamera di kanan.</div>
   <label class=t>Kamera mulai di detik ke- (video utama)</label>
   <input id=facestart type=number value=0 step=any>
-  <div class=hint>Isi 0 jika rekaman kamera dimulai bersamaan dengan video. Jika kamera mulai saat video di menit 2, isi 120. Setiap episode otomatis memakai bagian rekaman kamera yang sesuai.</div>
+  <div class=hint>Isi 0 jika rekaman kamera dimulai bersamaan dengan video. Jika kamera mulai saat video di menit 2, isi 120. Setiap part otomatis memakai bagian rekaman kamera yang sesuai.</div>
   <label class=t>Volume suara kamera <span class=val id=fvolv>100%</span></label>
   <input id=fvol type=range min=0 max=200 step=5 value=100 oninput="$('fvolv').textContent=this.value==0?'Mute':this.value+'%'">
   <label class=chk><input id=faceduck type=checkbox checked> Kecilkan audio video &amp; musik otomatis saat kamu bicara</label>
@@ -1041,10 +1041,10 @@ details.grp>div:last-child{padding-bottom:18px}
 
  <h3>Nama file</h3>
  <div class=row>
-  <div style="flex:2"><label class=t>Templat nama file</label><input id=nametpl type=text value="{nama}_ep{nn}"></div>
+  <div style="flex:2"><label class=t>Templat nama file</label><input id=nametpl type=text value="{nama}_part{nn}"></div>
   <div><label class=t>Nomor pertama</label><input id=lbstart type=number value=1 min=0 oninput="previewLb()"></div>
  </div>
- <div class=hint>{nama} = nama video asli, {judul} = judul seri, {nn} = nomor 01, 02…, {n} = nomor 1, 2… Contoh: Ep_{nn}_{judul}</div>
+ <div class=hint>{nama} = nama video asli, {judul} = judul seri, {nn} = nomor 01, 02…, {n} = nomor 1, 2… Contoh: Part_{nn}_{judul}</div>
 
  <h3>Caption &amp; komentar sematan</h3>
  <label class=chk><input id=meta type=checkbox checked onchange="$('p_meta').hidden=!this.checked"> Buat metadata_upload.csv dan .txt di folder hasil</label>
@@ -1055,7 +1055,7 @@ details.grp>div:last-child{padding-bottom:18px}
   <label class=t>Templat komentar sematan</label>
   <textarea id=cmttpl>Lanjut ke Part {ep_berikutnya} di postingan berikutnya ya!
 Produk di video: {link_afiliasi}</textarea>
-  <label class=t>Komentar sematan episode terakhir <span class=hint>(opsional)</span></label>
+  <label class=t>Komentar sematan part terakhir <span class=hint>(opsional)</span></label>
   <textarea id=cmtlast>Ini part terakhir, terima kasih sudah menonton sampai habis!
 Produk di video: {link_afiliasi}</textarea>
   <label class=t>Link afiliasi</label><input id=link type=text placeholder="https://…">
@@ -1083,7 +1083,7 @@ Produk di video: {link_afiliasi}</textarea>
  <div id=info></div>
  <div class="ban ok" id=ok hidden><span id=oktxt></span><button class=sec2 id=openf>Buka folder</button></div>
  <div class="ban err" id=err hidden></div>
- <div class="ban cn" id=cn hidden>Proses dibatalkan. Episode yang belum selesai sudah dihapus.</div>
+ <div class="ban cn" id=cn hidden>Proses dibatalkan. Part yang belum selesai sudah dihapus.</div>
  <details><summary>Detail proses</summary><pre id=log></pre></details>
 </div>
 
@@ -1213,10 +1213,10 @@ $('go').onclick=async()=>{
     facesize:$('facesize').value,faceborder:$('faceborder').checked,facestart:$('facestart').value,
     fvol:$('fvol').value,faceduck:$('faceduck').checked};
   if(!body.path.trim()) return msg('Pilih file video dulu.');
-  if(!(parseFloat(v)>0)) return msg('Isi jumlah episode atau menit dengan angka lebih dari 0.');
+  if(!(parseFloat(v)>0)) return msg('Isi jumlah part atau menit dengan angka lebih dari 0.');
   if(wmtype=='logo'&&!body.wm.trim()) return msg('Pilih file logo dulu, atau ubah ke "Tanpa watermark".');
   if(wmtype=='text'){const c=renderText();if(!c) return msg('Isi teks watermark dulu, atau ubah ke "Tanpa watermark".');body.wmpng=c.toDataURL('image/png')}
-  if(lbon&&!$('lbtext').value.trim()) return msg('Isi teks label episode, atau matikan label episode.');
+  if(lbon&&!$('lbtext').value.trim()) return msg('Isi teks label part, atau matikan label part.');
   setBusy(true);
   try{
     if($('srt').value.trim()){$('go').textContent='Menyiapkan subtitle…';Object.assign(body,await buildSubs($('srt').value))}
@@ -1228,7 +1228,7 @@ $('go').onclick=async()=>{
         n=Math.ceil(pr.duration/(parseFloat(v)*60));
       }
       n=Math.max(1,n);
-      if(n>300) throw new Error('Label episode maksimal untuk 300 episode. Kurangi jumlah episode atau matikan label.');
+      if(n>300) throw new Error('Label part maksimal untuk 300 part. Kurangi jumlah part atau matikan label.');
       const st=Math.trunc(parseFloat($('lbstart').value));
       body.by='episodes';body.episodes=n;body.lbsize=$('lbsize').value;body.labels=[];
       for(let i=0;i<n;i++)body.labels.push(lbCanvas(i,isNaN(st)?1:st,n).toDataURL('image/png'));
@@ -1257,14 +1257,14 @@ function render(s){
   let title=s.stage||'Memproses…',info='';
   if(s.running){
     info=s.stage_key=='cut'
-      ?'Episode '+Math.min(s.done+1,s.total)+' dari '+s.total+' · berjalan '+fmt(s.elapsed)+(s.speed?' · kecepatan '+s.speed.toFixed(1)+'×':'')+(s.eta!=null?' · sisa ± '+fmt(s.eta):'')
+      ?'Part '+Math.min(s.done+1,s.total)+' dari '+s.total+' · berjalan '+fmt(s.elapsed)+(s.speed?' · kecepatan '+s.speed.toFixed(1)+'×':'')+(s.eta!=null?' · sisa ± '+fmt(s.eta):'')
       :'Berjalan '+fmt(s.elapsed)+' · mohon tunggu sebentar';
-  }else if(s.result=='ok'){title=s.preview?'Pratinjau selesai':'Selesai';info=s.total+' episode · '+fmt(s.elapsed)}
+  }else if(s.result=='ok'){title=s.preview?'Pratinjau selesai':'Selesai';info=s.total+' part · '+fmt(s.elapsed)}
   else if(s.result=='error'){title='Gagal'}
   else if(s.result=='cancel'){title='Dibatalkan'}
   $('title').textContent=title;$('info').textContent=info;
   $('ok').hidden=s.result!='ok';$('err').hidden=s.result!='error';$('cn').hidden=s.result!='cancel';
-  $('oktxt').textContent=(s.preview?'Pratinjau selesai! ':'Berhasil! ')+s.total+' episode tersimpan di: '+s.outdir;
+  $('oktxt').textContent=(s.preview?'Pratinjau selesai! ':'Berhasil! ')+s.total+' part tersimpan di: '+s.outdir;
   if(s.result=='error')$('err').textContent=s.error||'Terjadi kesalahan.';
   const lg=$('log');lg.textContent=s.log.join('\n');lg.scrollTop=1e9;
 }

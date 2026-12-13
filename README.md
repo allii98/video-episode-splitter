@@ -1,30 +1,30 @@
 # Episode Splitter
 
-Bagi video panjang (film, podcast, rekaman live) menjadi **N episode** secara otomatis, lengkap dengan opsi **watermark / logo**. Berjalan lokal di **macOS dan Windows**, tanpa upload, tanpa langganan.
+Bagi video panjang (film, podcast, rekaman live) menjadi **N part** secara otomatis, lengkap dengan opsi **watermark / logo**. Berjalan lokal di **macOS dan Windows**, tanpa upload, tanpa langganan.
 
 ## Fitur
 
-- Bagi berdasarkan **jumlah episode** (misal 30) atau **menit per episode** (misal 4).
-- **Geser titik potong ke jeda hening terdekat** agar episode tidak terpotong di tengah dialog.
-- **Label episode otomatis** di tengah atas setiap video ("Part 1", "Part 2", dst.). Templat bisa diubah, misalnya `Part {n}/{total}`, lengkap dengan nomor awal, warna, dan ukuran.
+- Bagi berdasarkan **jumlah part** (misal 30) atau **menit per part** (misal 4).
+- **Geser titik potong ke jeda hening terdekat** agar part tidak terpotong di tengah dialog.
+- **Label part otomatis** di tengah atas setiap video ("Part 1", "Part 2", dst.). Templat bisa diubah, misalnya `Part {n}/{total}`, lengkap dengan nomor awal, warna, dan ukuran.
 - **Watermark logo (gambar) atau teks**: 5 posisi, ukuran dan opasitas bisa diatur. Teks mendukung warna, huruf tebal, bayangan, dan semua huruf (termasuk emoji), tanpa bergantung pada fitur `drawtext` FFmpeg.
 - **Pengaturan Facebook & Reels** (bagian yang bisa dilipat):
-  - **Kamera wajah (picture-in-picture)** untuk konten ulasan / reaksi: rekamanmu sendiri tampil bulat atau kotak di pojok, atau sebagai layar terbagi (atas-bawah untuk video vertikal, kiri-kanan untuk landscape). Isi detik saat kamera mulai merekam, dan setiap episode otomatis memakai bagian rekaman yang sesuai. Suara kamera ikut dicampur, dengan opsi mengecilkan audio video dan musik saat kamu bicara.
+  - **Kamera wajah (picture-in-picture)** untuk konten ulasan / reaksi: rekamanmu sendiri tampil bulat atau kotak di pojok, atau sebagai layar terbagi (atas-bawah untuk video vertikal, kiri-kanan untuk landscape). Isi detik saat kamera mulai merekam, dan setiap part otomatis memakai bagian rekaman yang sesuai. Suara kamera ikut dicampur, dengan opsi mengecilkan audio video dan musik saat kamu bicara.
   - **Format video**: 9:16 Reels (1080x1920), 4:5 Feed, 1:1, atau 16:9. Jika rasio berbeda, video ditampilkan utuh dengan latar blur dari video itu sendiri, atau dipotong agar memenuhi layar. Pada format vertikal, judul dan subtitle otomatis menjauhi area tombol Reels.
   - **Audio & narasi**: atur volume audio asli (sampai mute), tambahkan musik latar atau voice over (diulang otomatis bila lebih pendek), dengan opsi mengecilkan musik saat ada suara di video asli.
   - **Subtitle `.srt`**: dibakar ke video dengan kotak latar semi-transparan agar mudah dibaca di HP.
-  - **Templat nama file** (misalnya `Ep_{nn}_{judul}`) dan **metadata_upload.csv / .txt** berisi caption dan komentar sematan tiap episode dari templatmu sendiri, termasuk slot link afiliasi.
+  - **Templat nama file** (misalnya `Part_{nn}_{judul}`) dan **metadata_upload.csv / .txt** berisi caption dan komentar sematan tiap part dari templatmu sendiri, termasuk slot link afiliasi.
 - 3 mode render:
   | Mode | Kecepatan | Presisi |
   | :--- | :--- | :--- |
   | Cepat (tanpa re-encode) | Sangat cepat | Titik potong diselaraskan ke keyframe |
   | GPU (VideoToolbox / NVENC / QSV / AMF) | Cepat | Presisi, otomatis kembali ke CPU jika GPU gagal |
   | Presisi (libx264) | Paling lambat | Presisi |
-- **Pratinjau cepat**: render hanya 15 detik pertama tiap episode untuk mengecek label dan watermark dalam hitungan detik.
+- **Pratinjau cepat**: render hanya 15 detik pertama tiap part untuk mengecek label dan watermark dalam hitungan detik.
 - **Progres jelas**: tahap proses, persentase, perkiraan sisa waktu, tombol **Batal**, dan tombol **Buka folder** setelah selesai. Semua isian terkunci selama proses berjalan.
 - Dialog **Pilih file / folder** native.
 
-> Watermark, label episode, subtitle, kamera wajah, perubahan format, dan perubahan audio memerlukan re-encode, jadi mode **Cepat** otomatis berpindah ke mode **GPU**. Matikan semuanya jika ingin pemotongan tanpa re-encode.
+> Watermark, label part, subtitle, kamera wajah, perubahan format, dan perubahan audio memerlukan re-encode, jadi mode **Cepat** otomatis berpindah ke mode **GPU**. Matikan semuanya jika ingin pemotongan tanpa re-encode.
 
 ## Persyaratan
 
