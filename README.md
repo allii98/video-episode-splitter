@@ -6,7 +6,7 @@ Bagi video panjang (film, podcast, rekaman live) menjadi **N episode** secara ot
 
 - Bagi berdasarkan **jumlah episode** (misal 30) atau **menit per episode** (misal 4).
 - **Geser titik potong ke jeda hening terdekat** agar episode tidak terpotong di tengah dialog.
-- **Label episode otomatis** di tengah atas setiap video ("Episode 1", "Episode 2", dst.). Templat bisa diubah, misalnya `Episode {n}/{total}`, lengkap dengan nomor awal, warna, dan ukuran.
+- **Label episode otomatis** di tengah atas setiap video ("Part 1", "Part 2", dst.). Templat bisa diubah, misalnya `Part {n}/{total}`, lengkap dengan nomor awal, warna, dan ukuran.
 - **Watermark logo (gambar) atau teks**: 5 posisi, ukuran dan opasitas bisa diatur. Teks mendukung warna, huruf tebal, bayangan, dan semua huruf (termasuk emoji), tanpa bergantung pada fitur `drawtext` FFmpeg.
 - **Pengaturan Facebook & Reels** (bagian yang bisa dilipat):
   - **Kamera wajah (picture-in-picture)** untuk konten ulasan / reaksi: rekamanmu sendiri tampil bulat atau kotak di pojok, atau sebagai layar terbagi (atas-bawah untuk video vertikal, kiri-kanan untuk landscape). Isi detik saat kamera mulai merekam, dan setiap episode otomatis memakai bagian rekaman yang sesuai. Suara kamera ikut dicampur, dengan opsi mengecilkan audio video dan musik saat kamu bicara.

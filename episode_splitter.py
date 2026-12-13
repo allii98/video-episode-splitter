@@ -930,7 +930,7 @@ details.grp>div:last-child{padding-bottom:18px}
 <div class=sec><h2>Judul hook / label episode</h2>
 <label class=chk style="margin-top:10px"><input id=lbon type=checkbox checked onchange="updateLb()"> Tampilkan judul di tengah atas setiap episode</label>
 <div id=p_lb>
- <div class=pr style="margin-top:10px"><input id=lbtext type=text value="Episode {n}" oninput="previewLb()">
+ <div class=pr style="margin-top:10px"><input id=lbtext type=text value="Part {n}" oninput="previewLb()">
  <input id=lbcolor type=color value="#ffffff" oninput="previewLb()" title="Warna teks"></div>
  <div class=hint>Pakai {n} untuk nomor episode dan {total} untuk nomor terakhir. Contoh: Part {n}/{total}</div>
  <label class=chk><input id=lbbox type=checkbox onchange="previewLb()"> Kotak latar gelap (lebih mudah dibaca di HP)</label>
