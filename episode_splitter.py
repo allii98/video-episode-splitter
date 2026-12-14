@@ -857,23 +857,113 @@ PICK_KINDS = {
 PICK_LOCK = threading.Lock()
 
 
+def _win_front(tid, stop):
+    """Bawa dialog milik thread `tid` ke paling depan. Windows melarang proses latar
+    (server ini) merebut fokus, sehingga tanpa ini dialog muncul di belakang browser."""
+    import ctypes
+    from ctypes import wintypes as W
+    u = ctypes.windll.user32
+    u.GetForegroundWindow.restype = W.HWND
+    found = []
+    cb = ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)(
+        lambda h, _l: (found.append(h) if u.IsWindowVisible(h) else None) is None)
+    for _ in range(200):  # maks. ~10 detik
+        if stop.is_set():
+            return
+        found.clear()
+        u.EnumThreadWindows(tid, cb, 0)
+        if found:
+            h = found[0]
+            fg = u.GetForegroundWindow()
+            ftid = u.GetWindowThreadProcessId(fg, None) if fg else 0
+            if ftid and ftid != tid:
+                u.AttachThreadInput(ftid, tid, True)
+            u.SetWindowPos(h, W.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)  # TOPMOST
+            u.ShowWindow(h, 5)
+            u.BringWindowToTop(h)
+            u.SetForegroundWindow(h)
+            if ftid and ftid != tid:
+                u.AttachThreadInput(ftid, tid, False)
+            return
+        time.sleep(0.05)
+
+
+def _win_pick(label, exts):
+    import ctypes
+    from ctypes import wintypes as W
+    tid = ctypes.windll.kernel32.GetCurrentThreadId()
+    try:  # dialog tajam di layar HiDPI
+        ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    except (AttributeError, OSError):
+        pass
+    stop = threading.Event()
+    threading.Thread(target=_win_front, args=(tid, stop), daemon=True).start()
+    try:
+        if exts:
+            class OFN(ctypes.Structure):
+                _fields_ = [
+                    ("lStructSize", W.DWORD), ("hwndOwner", W.HWND), ("hInstance", W.HINSTANCE),
+                    ("lpstrFilter", W.LPCWSTR), ("lpstrCustomFilter", W.LPWSTR),
+                    ("nMaxCustFilter", W.DWORD), ("nFilterIndex", W.DWORD),
+                    ("lpstrFile", W.LPWSTR), ("nMaxFile", W.DWORD),
+                    ("lpstrFileTitle", W.LPWSTR), ("nMaxFileTitle", W.DWORD),
+                    ("lpstrInitialDir", W.LPCWSTR), ("lpstrTitle", W.LPCWSTR),
+                    ("Flags", W.DWORD), ("nFileOffset", W.WORD), ("nFileExtension", W.WORD),
+                    ("lpstrDefExt", W.LPCWSTR), ("lCustData", W.LPARAM),
+                    ("lpfnHook", ctypes.c_void_p), ("lpTemplateName", W.LPCWSTR),
+                    ("pvReserved", ctypes.c_void_p), ("dwReserved", W.DWORD),
+                    ("FlagsEx", W.DWORD)]
+            pat = ";".join("*." + e for e in exts)
+            flt = ctypes.create_unicode_buffer(
+                f"{label} ({pat})\0{pat}\0Semua file (*.*)\0*.*\0\0")
+            buf = ctypes.create_unicode_buffer(4096)
+            o = OFN()
+            o.lStructSize = ctypes.sizeof(OFN)
+            o.lpstrFilter = ctypes.cast(flt, W.LPCWSTR)
+            o.lpstrFile = ctypes.cast(buf, W.LPWSTR)
+            o.nMaxFile = 4096
+            o.lpstrTitle = f"Pilih file {label.lower()}"
+            # OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+            o.Flags = 0x00080000 | 0x00001000 | 0x00000800 | 0x00000008
+            ok = ctypes.windll.comdlg32.GetOpenFileNameW(ctypes.byref(o))
+            return buf.value if ok else ""
+
+        class BI(ctypes.Structure):
+            _fields_ = [("hwndOwner", W.HWND), ("pidlRoot", ctypes.c_void_p),
+                        ("pszDisplayName", W.LPWSTR), ("lpszTitle", W.LPCWSTR),
+                        ("ulFlags", W.UINT), ("lpfn", ctypes.c_void_p),
+                        ("lParam", W.LPARAM), ("iImage", ctypes.c_int)]
+        shell = ctypes.windll.shell32
+        shell.SHBrowseForFolderW.restype = ctypes.c_void_p
+        shell.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, W.LPWSTR]
+        ctypes.windll.ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ctypes.windll.ole32.OleInitialize(None)
+        name = ctypes.create_unicode_buffer(260)
+        b = BI()
+        b.pszDisplayName = ctypes.cast(name, W.LPWSTR)
+        b.lpszTitle = "Pilih folder output"
+        b.ulFlags = 0x0001 | 0x0040  # BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
+        pidl = shell.SHBrowseForFolderW(ctypes.byref(b))
+        if not pidl:
+            return ""
+        out = ctypes.create_unicode_buffer(4096)
+        shell.SHGetPathFromIDListW(pidl, out)
+        ctypes.windll.ole32.CoTaskMemFree(pidl)
+        return out.value
+    finally:
+        stop.set()
+
+
 def native_pick(kind):
     label, exts = PICK_KINDS[kind]
     if os.name == "nt":
-        if exts:
-            pat = ";".join("*." + e for e in exts)
-            dlg = ("$d=New-Object System.Windows.Forms.OpenFileDialog;"
-                   f"$d.Filter='{label} ({pat})|{pat}|Semua file (*.*)|*.*';"
-                   "$r=$d.ShowDialog($f);if($r -eq 'OK'){$d.FileName}")
-        else:
-            dlg = ("$d=New-Object System.Windows.Forms.FolderBrowserDialog;"
-                   "$r=$d.ShowDialog($f);if($r -eq 'OK'){$d.SelectedPath}")
-        script = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
-                  "Add-Type -AssemblyName System.Windows.Forms;"
-                  "$f=New-Object System.Windows.Forms.Form -Property @{TopMost=$true};" + dlg)
-        enc = base64.b64encode(script.encode("utf-16-le")).decode()
-        cmd = ["powershell", "-NoProfile", "-STA", "-EncodedCommand", enc]
-    elif sys.platform == "darwin":
+        if not PICK_LOCK.acquire(blocking=False):
+            raise RuntimeError("dialog lain masih terbuka")
+        try:
+            return _win_pick(label, exts)
+        finally:
+            PICK_LOCK.release()
+    if sys.platform == "darwin":
         if exts:
             types = ",".join(f'"{e}"' for e in exts)
             what = f"choose file of type {{{types}}}"
