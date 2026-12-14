@@ -514,7 +514,9 @@ def run_job(p):
             raise ValueError(f"File video tidak ditemukan: {src}")
         for tool in ("ffmpeg", "ffprobe"):
             if not shutil.which(tool):
-                raise ValueError(f"{tool} tidak ditemukan. Mac: brew install ffmpeg")
+                raise ValueError(
+                    f"{tool} tidak ditemukan. Windows: winget install Gyan.FFmpeg "
+                    "(lalu tutup & buka lagi terminal/aplikasi). Mac: brew install ffmpeg")
 
         dur = probe_duration(src)
         if p.get("by") == "minutes":
