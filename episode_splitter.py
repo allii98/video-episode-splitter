@@ -164,12 +164,44 @@ def probe_duration(path):
 
 
 def probe_size(path):
+    """Ukuran frame seperti yang dilihat filter ffmpeg (sudah memperhitungkan rotasi video HP)."""
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height", "-of", "csv=p=0", str(path)],
-        capture_output=True, text=True, check=True, **NOWIN).stdout.strip()
-    w, h = out.split(",")[:2]
-    return int(w), int(h)
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-of", "json",
+         "-show_entries", "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
+         str(path)],
+        capture_output=True, text=True, check=True, **NOWIN).stdout
+    st = json.loads(out)["streams"][0]
+    w, h = int(st["width"]), int(st["height"])
+    rot = st.get("tags", {}).get("rotate")
+    for sd in st.get("side_data_list", []):
+        if "rotation" in sd:
+            rot = sd["rotation"]
+    try:
+        if abs(int(float(rot or 0))) % 180 == 90:
+            w, h = h, w
+    except ValueError:
+        pass
+    return w, h
+
+
+def probe_sample_rate(path, default=48000):
+    """Sample rate stream audio pertama, atau default jika tidak ada audio."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=sample_rate", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, **NOWIN).stdout.strip()
+    try:
+        return int(out.split()[0]) or default
+    except (ValueError, IndexError):
+        return default
+
+
+def ffmpeg_major():
+    """Versi utama ffmpeg (0 jika tidak terbaca)."""
+    out = subprocess.run(["ffmpeg", "-hide_banner", "-version"],
+                         capture_output=True, text=True, **NOWIN).stdout
+    m = re.search(r"version\s+n?(\d+)\.", out)
+    return int(m.group(1)) if m else 0
 
 
 def has_audio(path):
@@ -183,6 +215,10 @@ def has_audio(path):
 # Format output: ukuran (lebar, tinggi) tujuan
 FORMATS = {"9x16": (1080, 1920), "4x5": (1080, 1350),
            "1x1": (1080, 1080), "16x9": (1920, 1080)}
+# Post-Processing Enhancement
+ENH_SPEED, ENH_ZOOM, ENH_ROTATE, ENH_AMB_VOL = 1.035, 1.14, 0.012, 0.12  # rotasi dalam radian
+# Rapatkan tempo: jeda hening lebih dari TRIM_MIN detik dipendekkan menjadi TRIM_KEEP detik
+TRIM_MIN, TRIM_KEEP = 1.2, 0.3
 SUB_W, SUB_H = 1080, 340  # ukuran kanvas subtitle dari UI (SUBW/SUBH di JS)
 
 
@@ -201,35 +237,102 @@ def _fill(src, w, h):
     return f"{src}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
 
 
-def input_order(wm=None, label=None, sub=None, face=None, bgm=False):
+def _backdrop(bg, fg, w, h):
+    """Latar: video sumber memenuhi w x h, diblur & digelapkan; video utama di tengah atasnya."""
+    return (f"{bg}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
+            f"boxblur=30:5,eq=brightness=-0.18,setsar=1[bdb];"
+            f"{fg}scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            f"setsar=1[bdf];[bdb][bdf]overlay=(W-w)/2:(H-h)/2")
+
+
+def episode_trims(silences, start, length):
+    """Rentang yang dibuang [(a, b)] relatif ke awal episode: tiap jeda hening > TRIM_MIN
+    detik disisakan TRIM_KEEP detik (separuh di awal, separuh di akhir jeda)."""
+    out, h = [], TRIM_KEEP / 2
+    for s, e in silences:
+        a, b = max(s, start) - start, min(e, start + length) - start
+        if b - a > TRIM_MIN:
+            out.append((a + h, b - h))
+    return out
+
+
+def trim_map(rem, x):
+    """Waktu x (relatif episode) setelah rentang rem dibuang."""
+    return x - sum(min(max(x - a, 0.0), b - a) for a, b in rem)
+
+
+def _trim_v(rem):
+    """Filter video untuk membuang rentang rem (timeline harus mulai di 0)."""
+    keep = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in rem)
+    shift = "+".join(f"clip(T-{a:.3f},0,{b - a:.3f})" for a, b in rem)
+    return f"select='not({keep})',setpts='PTS-({shift})/TB'"
+
+
+def _trim_a(rem):
+    keep = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in rem)
+    shift = "+".join(f"clip(T-{a:.3f},0,{b - a:.3f})" for a, b in rem)
+    return f"aselect='not({keep})',asetpts='PTS-({shift})/TB',aresample=async=1000"
+
+
+def input_order(wm=None, label=None, sub=None, face=None, bgm=False, amb=False):
     """Indeks input ffmpeg. HARUS sama dengan urutan -i di run_job: 0=video, lalu
-    watermark, label, subtitle, kamera, masker bulat, bingkai bulat, BGM (hanya yang aktif)."""
+    watermark, label, subtitle, kamera, masker bulat, bingkai bulat, BGM, audio ambient
+    (hanya yang aktif)."""
     circle = bool(face) and face["layout"] != "split" and face["shape"] == "circle"
     idx, k = {}, 1
     for key, on in (("wm", wm), ("label", label), ("sub", sub), ("face", face),
-                    ("mask", circle), ("ring", circle and face["border"]), ("bgm", bgm)):
+                    ("mask", circle), ("ring", circle and face["border"]), ("bgm", bgm),
+                    ("amb", amb)):
         if on:
             idx[key], k = k, k + 1
     return idx
 
 
 def build_filter(src_w, src_h, fmt="orig", fit="blur", wm=None, label=None,
-                 sub=None, audio=None, face=None):
+                 sub=None, audio=None, face=None, enh=None, trim=None):
     """Susun filter_complex. Indeks input mengikuti input_order().
     wm: {"pos","size","op"}. label: {"size"} (tengah atas). sub: {"size"}.
     audio: {"orig","bgm","duck","has","bgm_file"}.
     face: {"layout": tl/tr/bl/br/split, "shape": rect/circle, "size", "border",
            "delay" (detik kamera mulai setelah awal episode), "audio", "vol", "duck"}.
+    fit: "blur" / "fill" / "backdrop" (latar blur gelap 1080x1920, lihat _backdrop).
+    enh: {"speed", "zoom", "rotate", "sr", "amb" (ada file ambient), "ambvol"} =
+    Post-Processing Enhancement. Rotasi, zoom & warna hanya untuk video utama, grain setelah
+    format; semuanya sebelum overlay PNG. Percepatan diterapkan di akhir rantai sehingga
+    subtitle, label & kamera tetap sinkron.
+    trim: rentang [(a, b)] relatif episode yang dibuang (Rapatkan tempo), diterapkan ke video,
+    audio & kamera di awal rantai (subtitle dipetakan ulang di run_job).
     Hasil: (filter, audio_diubah). Video keluar di [v], audio di [a] jika audio_diubah."""
-    I = input_order(wm, label, sub, face, bool(audio and audio["bgm_file"]))
+    I = input_order(wm, label, sub, face, bool(audio and audio["bgm_file"]),
+                    bool(enh and enh["amb"]))
     chains, cur = [], "[0:v]"
     W, H = FORMATS.get(fmt, (src_w, src_h))
     portrait = H > W * 1.2
     d = face["delay"] if face else 0.0
+    vt = f"setpts=PTS-STARTPTS,{_trim_v(trim)}," if trim else ""
+    at = f"asetpts=PTS-STARTPTS,{_trim_a(trim)}," if trim else ""
+    backdrop = fit == "backdrop" and fmt in FORMATS and not (face and face["layout"] == "split")
+    if trim:
+        chains.append(f"[0:v]{vt}null[t0]")
+        cur = "[t0]"
+    if backdrop:
+        chains.append(f"{cur}split[bgraw][t1]")
+        cur = "[t1]"
+    if enh:
+        z, r = enh["zoom"], enh["rotate"]
+        # rotasi tipis + zoom tengah (menutup sudut hitam bekas rotasi), lalu kembali ke ukuran
+        # asli (genap, aman untuk yuv420p / encoder GPU) dan sedikit naikkan kontras & warna
+        cw, ch = int(src_w / z) // 2 * 2, int(src_h / z) // 2 * 2
+        chains.append(f"{cur}rotate={r}:ow=rotw({r}):oh=roth({r}),crop={cw}:{ch},"
+                      f"scale={src_w // 2 * 2}:{src_h // 2 * 2},setsar=1,"
+                      f"eq=contrast=1.04:saturation=1.05[e0]")
+        cur = "[e0]"
 
     if face and face["layout"] == "split":
         # layar terbagi: video utama di atas (atau kiri), kamera di bawah (atau kanan)
         fv = f"[{I['face']}:v]" + (f"tpad=start_duration={d:.3f}:color=black," if d > 0 else "")
+        if trim:
+            fv += vt
         if H >= W:
             h1 = H // 2 // 2 * 2
             chains.append(_fit_blur(cur, W, h1, "m") + "[p1]")
@@ -241,13 +344,19 @@ def build_filter(src_w, src_h, fmt="orig", fit="blur", wm=None, label=None,
             chains.append(_fill(fv, W - w1, H) + "[p2]")
             chains.append("[p1][p2]hstack[f0]")
         cur = "[f0]"
+    elif backdrop:
+        chains.append(_backdrop("[bgraw]", cur, W, H) + "[f0]")
+        cur = "[f0]"
     elif fmt in FORMATS:
         chains.append((_fill(cur, W, H) if fit == "fill" else _fit_blur(cur, W, H, "f")) + "[f0]")
         cur = "[f0]"
+    if enh:  # grain halus di resolusi akhir, sebelum kamera & overlay PNG
+        chains.append(f"{cur}noise=alls=3:allf=t+u[g0]")
+        cur = "[g0]"
 
     if face and face["layout"] != "split":
         pw = max(32, int(W * face["size"] / 100) // 2 * 2)
-        fv = f"[{I['face']}:v]setpts=PTS-STARTPTS+{d:.3f}/TB,"
+        fv = f"[{I['face']}:v]setpts=PTS-STARTPTS+{d:.3f}/TB," + (_trim_v(trim) + "," if trim else "")
         if face["shape"] == "circle":
             chains.append(f"{fv}scale={pw}:{pw}:force_original_aspect_ratio=increase,"
                           f"crop={pw}:{pw},format=yuva420p[fc];"
@@ -301,19 +410,20 @@ def build_filter(src_w, src_h, fmt="orig", fit="blur", wm=None, label=None,
         chains.append(f"[{I['sub']}:v]scale={w}:-1,format=rgba[sb];"
                       f"{cur}[sb]overlay=(W-w)/2:H-h-{m}:format=auto[o3]")
         cur = "[o3]"
-    chains.append(f"{cur}null[v]")
+    chains.append(f"{cur}setpts=PTS/{enh['speed']}[v]" if enh else f"{cur}null[v]")
 
     aout = False
+    afin = "[a0]" if enh else "[a]"  # dengan enhancement, audio masih diproses setelah ini
     if audio:
         norm = "aformat=sample_rates=48000:channel_layouts=stereo"
         src = {}  # sumber audio yang dicampur: o=asli, f=suara kamera, b=musik/narasi
         if audio["has"] and audio["orig"] > 0:
-            chains.append(f"[0:a]volume={audio['orig'] / 100:.2f},{norm}[ao]")
+            chains.append(f"[0:a]{at}volume={audio['orig'] / 100:.2f},{norm}[ao]")
             src["o"] = "[ao]"
         if face and face["audio"]:
             dl = f"adelay=delays={int(d * 1000)}:all=1," if d > 0 else ""
             chains.append(f"[{I['face']}:a]asetpts=PTS-STARTPTS,{dl}"
-                          f"volume={face['vol'] / 100:.2f},{norm}[af]")
+                          + (_trim_a(trim) + "," if trim else "") + f"volume={face['vol'] / 100:.2f},{norm}[af]")
             src["f"] = "[af]"
         if audio["bgm_file"]:
             chains.append(f"[{I['bgm']}:a]volume={audio['bgm'] / 100:.2f},{norm}[ab]")
@@ -336,13 +446,31 @@ def build_filter(src_w, src_h, fmt="orig", fit="blur", wm=None, label=None,
         ins = list(src.values())
         if len(ins) > 1:
             chains.append("".join(ins) + f"amix=inputs={len(ins)}:duration=longest:"
-                          f"dropout_transition=0:normalize=0[a]")
+                          f"dropout_transition=0:normalize=0{afin}")
             aout = True
         elif ins:
-            chains.append(f"{ins[0]}anull[a]")
+            chains.append(f"{ins[0]}anull{afin}")
             aout = True
         elif audio["has"]:
-            chains.append("[0:a]volume=0[a]")
+            chains.append(f"[0:a]{at}volume=0{afin}")
+            aout = True
+    if enh:
+        # percepat + naikkan nada lewat sample rate asli (seperti memutar pita lebih cepat),
+        # geser sedikit profil vokal dengan EQ lalu lebarkan stereo
+        sr = enh["sr"]
+        sfmt = f"aformat=sample_rates={sr}:channel_layouts=stereo"
+        if aout:
+            chains.append(f"[a0]aresample={sr},asetrate={round(sr * enh['speed'])},"
+                          f"aresample={sr},{sfmt},"
+                          "equalizer=f=300:t=q:w=1:g=-2,equalizer=f=3200:t=q:w=1:g=2,"
+                          f"stereotools=mlev=0.95:slev=1.08,{sfmt}"
+                          + ("[a1]" if enh["amb"] else "[a]"))
+        if enh["amb"]:
+            chains.append(f"[{I['amb']}:a]volume={enh['ambvol']:.2f},{sfmt}"
+                          + ("[am]" if aout else "[a]"))
+            if aout:
+                chains.append("[a1][am]amix=inputs=2:duration=first:"
+                              "dropout_transition=0:normalize=0[a]")
             aout = True
     return ";".join(chains), aout
 
@@ -474,21 +602,21 @@ def pick_hw_encoder():
 
 
 def find_silences(path, dur, noise_db=-35, min_dur=0.4):
-    """Titik tengah jeda hening (detik). Sambil melaporkan progres analisis."""
+    """Rentang jeda hening [(mulai, selesai)] dalam detik. Sambil melaporkan progres analisis."""
     cmd = ["ffmpeg", "-hide_banner", "-i", str(path), "-vn",
            "-af", f"silencedetect=noise={noise_db}dB:d={min_dur}",
            "-f", "null", "-"]
     p = subprocess.Popen(cmd, stderr=subprocess.PIPE, text=True,
                          errors="replace", **NOWIN)
     PROC["p"] = p
-    starts, mids = [], []
+    starts, ranges = [], []
     for line in p.stderr:
         m = re.search(r"silence_start: (-?[\d.]+)", line)
         if m:
             starts.append(max(0.0, float(m.group(1))))
         m = re.search(r"silence_end: ([\d.]+)", line)
         if m and starts:
-            mids.append((starts.pop() + float(m.group(1))) / 2)
+            ranges.append((starts.pop(), float(m.group(1))))
         tm = re.search(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", line)
         if tm and dur > 0:
             t = int(tm.group(1)) * 3600 + int(tm.group(2)) * 60 + float(tm.group(3))
@@ -498,7 +626,7 @@ def find_silences(path, dur, noise_db=-35, min_dur=0.4):
             break
     p.wait()
     check_cancel()
-    return mids
+    return ranges
 
 
 def keyframes(path):
@@ -539,6 +667,7 @@ def run_job(p):
     label_dir = None
     sub_dir = None
     face_dir = None
+    tmp_dir = tempfile.mkdtemp(prefix="epjob_")
     out = None
     try:
         set_stage("prepare", "Memeriksa video…")
@@ -620,6 +749,26 @@ def run_job(p):
             bgm = clean_path(p["bgm"])
             if not bgm.is_file():
                 raise ValueError(f"File audio tidak ditemukan: {bgm}")
+        # --- Post-Processing Enhancement: kecepatan/nada, rotasi/zoom, warna, grain, EQ, ambient
+        enh = None
+        if p.get("enh"):
+            amb = None
+            if str(p.get("amb", "")).strip():
+                amb = clean_path(p["amb"])
+                if not amb.is_file():
+                    raise ValueError(f"File audio ambient tidak ditemukan: {amb}")
+            sr = probe_sample_rate(src)
+            enh = {"speed": ENH_SPEED, "zoom": ENH_ZOOM, "rotate": ENH_ROTATE, "sr": sr,
+                   "amb": bool(amb), "ambvol": ENH_AMB_VOL}
+            log(f"Post-Processing Enhancement aktif: kecepatan {ENH_SPEED}x (audio {sr} Hz), "
+                f"rotasi {math.degrees(ENH_ROTATE):.1f}°, zoom {ENH_ZOOM}x, kontras +4%, "
+                "saturasi +5%, grain, EQ vokal, stereo lebar"
+                + (f", audio ambient {ENH_AMB_VOL * 100:.0f}%" if amb else ""))
+        speed = enh["speed"] if enh else 1.0
+        backdrop = bool(p.get("backdrop"))
+        tighten = bool(p.get("tighten"))
+        if tighten:
+            log(f"Rapatkan tempo: jeda hening > {TRIM_MIN:g} dtk dipendekkan jadi {TRIM_KEEP:g} dtk")
         # --- kamera wajah (picture-in-picture): rekaman diri sendiri untuk ulasan / reaksi
         face_file, face = None, None
         if str(p.get("face", "")).strip():
@@ -645,35 +794,43 @@ def run_job(p):
         ovol = max(0.0, min(200.0, float(p.get("ovol", 100))))
         bvol = max(0.0, min(200.0, float(p.get("bvol", 100))))
         audio = None
-        if bgm or ovol != 100 or (face and face["audio"]):
+        if bgm or ovol != 100 or (face and face["audio"]) or enh or tighten:
             audio = {"orig": ovol, "bgm": bvol, "duck": bool(p.get("duck")),
                      "has": has_audio(src), "bgm_file": bool(bgm)}
             log(f"Audio asli {ovol:.0f}%" + (f", musik/narasi {bvol:.0f}%" if bgm else "")
                 + (f", suara kamera {face['vol']:.0f}%" if face and face["audio"] else ""))
 
         fmt = p.get("fmt") if p.get("fmt") in FORMATS else "orig"
+        fit = p.get("fit", "blur")
+        if backdrop:
+            fmt, fit = "9x16", "backdrop"
+            if face and face["layout"] == "split":
+                log("Latar blur 1080x1920 tidak dipakai bersama kamera layar terbagi")
+            else:
+                log("Latar blur 1080x1920 aktif (Blurred Backdrop Canvas)")
         if fmt != "orig":
             log(f"Format output {FORMATS[fmt][0]}x{FORMATS[fmt][1]}")
 
-        reencode = bool(wm_file or label_files or sub_cues or audio or face or fmt != "orig")
+        reencode = bool(wm_file or label_files or sub_cues or audio or face or enh or tighten
+                        or fmt != "orig")
         src_w = src_h = 0
         if reencode:
             src_w, src_h = probe_size(src)
 
-        def make_filter(face_ep):
-            """filter_complex untuk satu episode (posisi kamera bisa berbeda tiap episode)."""
+        def make_filter(face_ep, trim):
+            """filter_complex untuk satu episode (posisi kamera & jeda bisa berbeda tiap episode)."""
             return build_filter(
-                src_w, src_h, fmt, p.get("fit", "blur"),
+                src_w, src_h, fmt, fit,
                 {"pos": p.get("wmpos", "br"), "size": float(p.get("wmsize", 15)),
                  "op": float(p.get("wmop", 80))} if wm_file else None,
                 {"size": float(p.get("lbsize", 30))} if label_files else None,
                 {"size": float(p.get("subsize", 100))} if sub_cues else None,
-                audio, face_ep)
+                audio, face_ep, enh, trim)
 
         mode = p.get("mode", "copy")
         if reencode and mode == "copy":
             mode = "hw"
-            log("Format/watermark/label/subtitle/audio/kamera butuh re-encode: "
+            log("Format/watermark/label/subtitle/audio/kamera/enhancement/tempo butuh re-encode: "
                 "mode cepat diganti ke mode GPU")
 
         preview = bool(p.get("preview"))
@@ -683,11 +840,17 @@ def run_job(p):
             log(f"Pratinjau cepat: hanya {PREVIEW_SEC} detik pertama tiap part")
 
         # --- analisis titik potong
-        silences = []
-        if p.get("snap") and not preview:
-            set_stage("analyze", "Mencari jeda hening supaya dialog tidak terpotong…", 0.0)
-            silences = find_silences(src, dur)
-            log(f"Ditemukan {len(silences)} jeda hening")
+        silences, pauses = [], []
+        snap = bool(p.get("snap")) and not preview
+        if snap or tighten:
+            set_stage("analyze", "Mencari jeda hening…", 0.0)
+            ranges = find_silences(src, dur, min_dur=0.4 if snap else TRIM_MIN)
+            if snap:
+                silences = [(a + b) / 2 for a, b in ranges]
+                log(f"Ditemukan {len(silences)} jeda hening")
+            if tighten:
+                pauses = [(a, b) for a, b in ranges if b - a > TRIM_MIN]
+                log(f"Ditemukan {len(pauses)} jeda panjang (> {TRIM_MIN:g} dtk)")
         check_cancel()
 
         cuts = make_cuts(dur, n, silences, float(p.get("window", 20)))
@@ -718,6 +881,7 @@ def run_job(p):
             STATE["done"] = 0
 
         hw_enc = pick_hw_encoder() if mode == "hw" else None
+        fc_flag = "-filter_complex_script" if 0 < ffmpeg_major() < 7 else "-/filter_complex"
         if mode == "hw":
             log(f"Encoder GPU: {hw_enc}" if hw_enc
                 else "Encoder GPU tidak ditemukan, memakai libx264")
@@ -738,6 +902,12 @@ def run_job(p):
             start, length = cuts[i], cuts[i + 1] - cuts[i]
             ext = src.suffix if mode == "copy" else ".mp4"
             rlen = min(length, PREVIEW_SEC) if preview else length
+            trim = episode_trims(pauses, start, rlen) if pauses else []
+            cut = sum(b - a for a, b in trim)
+            if trim:
+                log(f"Part {i+1}: {len(trim)} jeda dirapatkan (-{cut:.1f} dtk)")
+            # durasi hasil (lebih pendek jika jeda dirapatkan / enhancement mempercepat)
+            olen = (rlen - cut) / speed
             tag = "_pratinjau" if preview else ""
             no = first + i
             fname = safe_name(fill(nametpl, {"nama": src.stem, "judul": judul or src.stem,
@@ -752,7 +922,9 @@ def run_job(p):
                 base += ["-i", label_files[i]]
             if sub_cues:
                 lst = os.path.join(sub_dir, f"ep{i}.ffconcat")
-                write_sub_list(lst, sub_cues, start, rlen)
+                cues = [(start + trim_map(trim, s - start), start + trim_map(trim, e - start), f)
+                        for s, e, f in sub_cues] if trim else sub_cues
+                write_sub_list(lst, cues, start, rlen - cut)
                 base += ["-f", "concat", "-safe", "0", "-i", lst]
             # kamera: bagian rekaman yang sejajar dengan episode ini (bisa mulai di tengah)
             face_ep = None
@@ -771,10 +943,18 @@ def run_job(p):
                     log(f"Part {i+1}: di luar rekaman kamera, tanpa kamera wajah")
             if audio and audio["bgm_file"]:
                 base += ["-stream_loop", "-1", "-i", str(bgm)]
-            base += ["-t", f"{rlen:.3f}"]
+            if enh and enh["amb"]:
+                base += ["-stream_loop", "-1", "-i", str(amb)]
+            base += ["-t", f"{olen:.3f}"]
             if reencode:
-                vfilter, aout = make_filter(face_ep)
-                base += ["-filter_complex", vfilter, "-map", "[v]",
+                vfilter, aout = make_filter(face_ep, trim)
+                if len(vfilter) > 8000:  # banyak jeda: hindari batas panjang perintah Windows
+                    fpath = os.path.join(tmp_dir, f"ep{i}.filter")
+                    Path(fpath).write_text(vfilter, encoding="utf-8")
+                    base += [fc_flag, fpath]
+                else:
+                    base += ["-filter_complex", vfilter]
+                base += ["-map", "[v]",
                          "-map", "[a]" if aout else "0:a?", "-pix_fmt", "yuv420p"]
             enc_sw = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
                       "-c:a", "aac", "-b:a", "160k"]
@@ -792,7 +972,8 @@ def run_job(p):
             for a, args in enumerate(attempts):
                 tail = []
                 pr = subprocess.Popen(
-                    base + args + ["-progress", "pipe:1", "-nostats", str(out)],
+                    base + args + ["-map_metadata", "-1", "-fflags", "+bitexact",
+                                   "-progress", "pipe:1", "-nostats", str(out)],
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, errors="replace", **NOWIN)
                 PROC["p"] = pr
@@ -801,7 +982,7 @@ def run_job(p):
                     m = re.match(r"out_time_(?:us|ms)=(\d+)", line)
                     if m:
                         t = int(m.group(1)) / 1e6
-                        set_frac((i + min(1.0, t / max(rlen, 0.1))) / n)
+                        set_frac((i + min(1.0, t / max(olen, 0.1))) / n)
                     elif line.startswith("speed="):
                         sm = re.match(r"speed=\s*([\d.]+)x", line)
                         if sm:
@@ -823,7 +1004,8 @@ def run_job(p):
             with LOCK:
                 STATE["done"] = i + 1
             set_frac((i + 1) / n)
-            rows.append({"no": no, "file": out.name, "start": start, "end": start + length})
+            rows.append({"no": no, "file": out.name, "start": start, "end": start + length,
+                         "dur": olen})
 
         if p.get("meta") and not preview:
             last = first + n - 1
@@ -837,7 +1019,7 @@ def run_job(p):
                     else p.get("cmttpl", "")
                 meta.append({"part": r["no"], "file": r["file"],
                              "mulai": hms(r["start"]), "selesai": hms(r["end"]),
-                             "durasi": hms(r["end"] - r["start"]),
+                             "durasi": hms(r["dur"]),
                              "caption": fill(str(p.get("captpl", "")), ctx).strip(),
                              "komentar_sematan": fill(str(cmt or ""), ctx).strip()})
             write_metadata(outdir, meta)
@@ -865,7 +1047,7 @@ def run_job(p):
                 pass
         if label_dir:
             shutil.rmtree(label_dir, ignore_errors=True)
-        for d in (sub_dir, face_dir):
+        for d in (sub_dir, face_dir, tmp_dir):
             if d:
                 shutil.rmtree(d, ignore_errors=True)
         with LOCK:
@@ -1198,6 +1380,18 @@ details.grp>div:last-child{padding-bottom:18px}
   <label class=chk><input id=duck type=checkbox> Kecilkan musik otomatis saat ada suara di video asli</label>
  </div>
 
+ <h3>Post-Processing Enhancement</h3>
+ <label class=chk><input id=enh type=checkbox onchange="$('p_enh').hidden=!this.checked"> Aktifkan enhancement sebelum video dipotong</label>
+ <div id=p_enh hidden>
+  <div class=hint>Kecepatan 1.035&times; (nada audio ikut naik), rotasi tipis 0.7&deg; + zoom tengah 1.14&times;, kontras +4% &amp; saturasi +5%, grain halus, EQ vokal &amp; stereo sedikit lebih lebar, metadata file asli dihapus. Durasi tiap part jadi sedikit lebih pendek. Berlaku untuk mode GPU maupun CPU (mode cepat otomatis diganti ke GPU).</div>
+  <label class=t>Audio ambient / latar <span class=hint>(opsional, volume 12%, diulang bila lebih pendek)</span></label>
+  <div class=pr><input id=amb type=text placeholder="Pilih file audio, atau tempel path-nya">
+  <button class="pick sec2" hidden onclick="pick('pick_audio','amb')">Pilih&hellip;</button></div>
+ </div>
+ <label class=chk><input id=backdrop type=checkbox onchange="updateFmt()"> Latar blur 1080&times;1920 (Blurred Backdrop Canvas)</label>
+ <div class=hint id=h_backdrop hidden>Video utama di tengah, di atas versi blur &amp; lebih gelap dari video itu sendiri; label &amp; watermark di lapisan paling atas. Menggantikan pilihan Format video.</div>
+ <label class=chk><input id=tighten type=checkbox> Rapatkan tempo (jeda hening &gt; 1.2 dtk dipotong jadi 0.3 dtk)</label>
+
  <h3>Subtitle</h3>
  <label class=t>File subtitle <span class=hint>(.srt, opsional)</span></label>
  <div class=pr><input id=srt type=text placeholder="Pilih file .srt, atau tempel path-nya" oninput="updateSub()">
@@ -1332,7 +1526,10 @@ function subCanvas(t){
 function previewSub(){$('pvs').src=subCanvas('Contoh subtitle yang mudah dibaca\ndi layar HP').toDataURL('image/png')}
 function updateSub(){$('p_sub').hidden=!$('srt').value.trim();previewSub()}
 function updateAud(){$('p_bgm').hidden=!$('bgm').value.trim()}
-function updateFmt(){$('p_fit').hidden=$('fmt').value=='orig'}
+function updateFmt(){
+  const bd=$('backdrop').checked;$('h_backdrop').hidden=!bd;$('fmt').disabled=bd;
+  $('p_fit').hidden=bd||$('fmt').value=='orig';
+}
 function updateFace(){
   $('p_face').hidden=!$('face').value.trim();
   const sp=$('facelayout').value=='split';
@@ -1374,7 +1571,7 @@ function updateWm(){
 
 function setBusy(b){
   document.querySelectorAll('#form input,#form select,#form button,#form textarea').forEach(e=>e.disabled=b);
-  $('go').disabled=b;$('stop').disabled=!b;
+  $('go').disabled=b;$('stop').disabled=!b;if(!b)updateFmt();
   $('go').textContent=b?'Memproses…':'Mulai potong';
   $('form').classList.toggle('busy',b);
 }
@@ -1391,7 +1588,9 @@ $('go').onclick=async()=>{
     cmtlast:$('cmtlast').value,link:$('link').value,
     face:$('face').value,facelayout:$('facelayout').value,faceshape:$('faceshape').value,
     facesize:$('facesize').value,faceborder:$('faceborder').checked,facestart:$('facestart').value,
-    fvol:$('fvol').value,faceduck:$('faceduck').checked};
+    fvol:$('fvol').value,faceduck:$('faceduck').checked,
+    enh:$('enh').checked,amb:$('enh').checked?$('amb').value:'',
+    backdrop:$('backdrop').checked,tighten:$('tighten').checked};
   if(!body.path.trim()) return msg('Pilih file video dulu.');
   if(!(parseFloat(v)>0)) return msg('Isi jumlah part atau menit dengan angka lebih dari 0.');
   if(wmtype=='logo'&&!body.wm.trim()) return msg('Pilih file logo dulu, atau ubah ke "Tanpa watermark".');
