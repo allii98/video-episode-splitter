@@ -56,7 +56,40 @@ def _setup_path():
     base = getattr(sys, "_MEIPASS", None)
     if base:
         extra.insert(0, os.path.join(base, "bin"))
-    os.environ["PATH"] = os.pathsep.join(extra + [os.environ.get("PATH", "")])
+    after = _win_ffmpeg_dirs() if os.name == "nt" else []
+    have = set(os.environ.get("PATH", "").lower().split(os.pathsep))
+    after = [d for d in after if d.lower() not in have]
+    os.environ["PATH"] = os.pathsep.join(
+        extra + [os.environ.get("PATH", "")] + after)
+
+
+def _win_ffmpeg_dirs():
+    """Di Windows, terminal/aplikasi yang sudah terbuka sebelum FFmpeg dipasang
+    (mis. lewat winget) tidak melihat PATH baru. Baca PATH terkini dari registry
+    dan cari lokasi pemasangan FFmpeg yang umum."""
+    dirs = []
+    try:
+        import winreg
+        for root, key in ((winreg.HKEY_CURRENT_USER, "Environment"),
+                          (winreg.HKEY_LOCAL_MACHINE,
+                           r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
+            try:
+                with winreg.OpenKey(root, key) as k:
+                    val = winreg.QueryValueEx(k, "Path")[0]
+                dirs += [os.path.expandvars(d) for d in val.split(";") if d]
+            except OSError:
+                pass
+    except ImportError:
+        pass
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        wg = Path(local) / "Microsoft" / "WinGet"
+        dirs.append(str(wg / "Links"))
+        dirs += [str(p.parent) for p in wg.glob("Packages/*FFmpeg*/*/bin/ffmpeg.exe")]
+    for d in (r"C:\ffmpeg\bin", r"C:\Program Files\ffmpeg\bin",
+              os.path.expandvars(r"%USERPROFILE%\scoop\shims"), r"C:\ProgramData\chocolatey\bin"):
+        dirs.append(d)
+    return [d for d in dirs if os.path.isdir(d)]
 
 
 _setup_path()
@@ -512,6 +545,8 @@ def run_job(p):
         src = clean_path(p["path"])
         if not src.is_file():
             raise ValueError(f"File video tidak ditemukan: {src}")
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            _setup_path()  # mungkin baru dipasang saat aplikasi sudah berjalan
         for tool in ("ffmpeg", "ffprobe"):
             if not shutil.which(tool):
                 raise ValueError(
