@@ -845,6 +845,51 @@ def open_folder(path):
         subprocess.Popen(["xdg-open", path])
 
 
+# Dialog pilih file untuk mode browser: dibuka oleh server (di komputer yang sama),
+# lewat alat bawaan OS, karena browser tidak memberi path lengkap file.
+PICK_KINDS = {
+    "pick_file": ("Video", ["mp4", "mkv", "mov", "avi", "webm", "m4v"]),
+    "pick_logo": ("Gambar", ["png", "jpg", "jpeg", "webp"]),
+    "pick_audio": ("Audio", ["mp3", "m4a", "aac", "wav", "ogg", "flac"]),
+    "pick_srt": ("Subtitle", ["srt"]),
+    "pick_folder": ("Folder", None),
+}
+PICK_LOCK = threading.Lock()
+
+
+def native_pick(kind):
+    label, exts = PICK_KINDS[kind]
+    if os.name == "nt":
+        if exts:
+            pat = ";".join("*." + e for e in exts)
+            dlg = ("$d=New-Object System.Windows.Forms.OpenFileDialog;"
+                   f"$d.Filter='{label} ({pat})|{pat}|Semua file (*.*)|*.*';"
+                   "$r=$d.ShowDialog($f);if($r -eq 'OK'){$d.FileName}")
+        else:
+            dlg = ("$d=New-Object System.Windows.Forms.FolderBrowserDialog;"
+                   "$r=$d.ShowDialog($f);if($r -eq 'OK'){$d.SelectedPath}")
+        script = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+                  "Add-Type -AssemblyName System.Windows.Forms;"
+                  "$f=New-Object System.Windows.Forms.Form -Property @{TopMost=$true};" + dlg)
+        enc = base64.b64encode(script.encode("utf-16-le")).decode()
+        cmd = ["powershell", "-NoProfile", "-STA", "-EncodedCommand", enc]
+    elif sys.platform == "darwin":
+        if exts:
+            types = ",".join(f'"{e}"' for e in exts)
+            what = f"choose file of type {{{types}}}"
+        else:
+            what = "choose folder"
+        cmd = ["osascript", "-e", "activate", "-e", f"POSIX path of ({what})"]
+    else:
+        cmd = ["zenity", "--file-selection"]
+        cmd += ["--file-filter", f"{label} | " + " ".join("*." + e for e in exts)] if exts \
+            else ["--directory"]
+    with PICK_LOCK:
+        r = subprocess.run(cmd, capture_output=True, **NOWIN)
+    out = r.stdout.decode("utf-8", "replace").strip()
+    return out.splitlines()[-1].strip() if r.returncode == 0 and out else ""
+
+
 # ---------------------------------------------------------------- UI
 HTML = r"""<!doctype html><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
@@ -1101,8 +1146,16 @@ document.getElementById('form').addEventListener('input',()=>msg(''));
 
 $('by').onchange=()=>{const e=$('by').value=='episodes';$('vl').textContent=e?'Jumlah':'Menit';$('val').value=e?30:4;previewLb()};
 $('val').addEventListener('input',previewLb);
-window.addEventListener('pywebviewready',()=>document.querySelectorAll('.pick').forEach(b=>b.hidden=false));
-async function pick(fn,id){const v=await pywebview.api[fn]();if(v)$(id).value=v}
+document.querySelectorAll('.pick').forEach(b=>b.hidden=false);
+async function pick(fn,id){
+  let v='';
+  if(window.pywebview&&pywebview.api&&pywebview.api[fn]) v=await pywebview.api[fn]();
+  else{
+    try{const r=await(await fetch('/pick',{method:'POST',body:JSON.stringify({kind:fn})})).json();
+      if(r.error) return msg(r.error); v=r.path}
+    catch(e){return msg('Dialog pilih file gagal: '+e)}
+  }
+  if(v)$(id).value=v}
 
 const FONT='-apple-system,"Segoe UI",Helvetica,Arial,sans-serif';
 function rrect(x,X,Y,w,h,r){x.beginPath();if(x.roundRect)x.roundRect(X,Y,w,h,r);else x.rect(X,Y,w,h);x.fill()}
@@ -1347,6 +1400,16 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, "{}")
             threading.Timer(0.4, os._exit, (0,)).start()
             return
+        if self.path == "/pick":
+            n = int(self.headers.get("Content-Length", 0))
+            try:
+                kind = json.loads(self.rfile.read(n) or b"{}").get("kind", "")
+                if kind not in PICK_KINDS:
+                    raise ValueError("Jenis dialog tidak dikenal")
+                return self._send(200, json.dumps({"path": native_pick(kind)}))
+            except Exception as e:  # noqa: BLE001  (mis. zenity tidak terpasang)
+                return self._send(200, json.dumps(
+                    {"error": f"Dialog pilih file tidak bisa dibuka ({e}). Tempel path-nya saja."}))
         if self.path == "/open_folder":
             d = STATE.get("outdir", "")
             if d and Path(d).is_dir():
