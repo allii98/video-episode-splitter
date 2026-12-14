@@ -239,8 +239,12 @@ def _fill(src, w, h):
 
 def _backdrop(bg, fg, w, h):
     """Latar: video sumber memenuhi w x h, diblur & digelapkan; video utama di tengah atasnya."""
-    return (f"{bg}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
-            f"boxblur=30:5,eq=brightness=-0.18,setsar=1[bdb];"
+    # blur di 1/8 resolusi lalu diperbesar: tampilan setara boxblur=30:5 di 1080x1920,
+    # tapi jauh lebih cepat (boxblur besar di resolusi penuh sangat lambat)
+    bw, bh = max(16, w // 8 // 2 * 2), max(16, h // 8 // 2 * 2)
+    return (f"{bg}scale={bw}:{bh}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
+            f"crop={bw}:{bh},boxblur=4:5,eq=brightness=-0.18,scale={w}:{h}:flags=bilinear,"
+            f"setsar=1[bdb];"
             f"{fg}scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
             f"setsar=1[bdf];[bdb][bdf]overlay=(W-w)/2:(H-h)/2")
 
@@ -320,12 +324,20 @@ def build_filter(src_w, src_h, fmt="orig", fit="blur", wm=None, label=None,
         cur = "[t1]"
     if enh:
         z, r = enh["zoom"], enh["rotate"]
-        # rotasi tipis + zoom tengah (menutup sudut hitam bekas rotasi), lalu kembali ke ukuran
-        # asli (genap, aman untuk yuv420p / encoder GPU) dan sedikit naikkan kontras & warna
-        cw, ch = int(src_w / z) // 2 * 2, int(src_h / z) // 2 * 2
-        chains.append(f"{cur}rotate={r}:ow=rotw({r}):oh=roth({r}),crop={cw}:{ch},"
-                      f"scale={src_w // 2 * 2}:{src_h // 2 * 2},setsar=1,"
-                      f"eq=contrast=1.04:saturation=1.05[e0]")
+        # ukuran video utama di hasil akhir (agar rotasi tidak dikerjakan di resolusi penuh
+        # bila nanti toh diperkecil, misalnya 1920x1080 di kanvas 1080x1920)
+        sc = 1.0
+        if fmt in FORMATS and not (face and face["layout"] == "split"):
+            sc = (max if fit == "fill" else min)(W / src_w, H / src_h)
+        tw, th = int(src_w * sc) // 2 * 2, int(src_h * sc) // 2 * 2
+        pre = min(1.0, sc * z)
+        # rotasi tipis + zoom tengah (menutup sudut hitam bekas rotasi), lalu ke ukuran tujuan
+        # (genap, aman untuk yuv420p / encoder GPU) dan sedikit naikkan kontras & warna
+        pw, ph = int(src_w * pre) // 2 * 2, int(src_h * pre) // 2 * 2
+        cw, ch = int(pw / z) // 2 * 2, int(ph / z) // 2 * 2
+        chains.append(f"{cur}" + (f"scale={pw}:{ph}," if pre < 1 else "")
+                      + f"rotate={r}:ow=rotw({r}):oh=roth({r}),crop={cw}:{ch},"
+                      f"scale={tw}:{th},setsar=1,eq=contrast=1.04:saturation=1.05[e0]")
         cur = "[e0]"
 
     if face and face["layout"] == "split":
@@ -592,13 +604,26 @@ def write_metadata(outdir, rows):
     (outdir / "metadata_upload.txt").write_text("\n".join(parts), encoding="utf-8")
 
 
+def _hw_works(enc):
+    """Coba encode 1 frame: encoder bisa ada di build ffmpeg tapi GPU-nya tidak ada."""
+    try:
+        return subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+             "-i", "color=s=256x256:d=0.1", "-frames:v", "1", "-pix_fmt", "yuv420p",
+             "-c:v", enc, "-f", "null", "-"],
+            capture_output=True, timeout=20, **NOWIN).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def pick_hw_encoder():
-    """Encoder H.264 hardware: VideoToolbox (Mac) atau NVENC/QSV/AMF (Windows)."""
+    """Encoder H.264 hardware yang benar-benar jalan di komputer ini:
+    VideoToolbox (Mac) atau NVENC/QSV/AMF (Windows)."""
     cands = ["h264_videotoolbox"] if sys.platform == "darwin" \
         else ["h264_nvenc", "h264_qsv", "h264_amf"]
     out = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"],
                          capture_output=True, text=True, **NOWIN).stdout
-    return next((c for c in cands if c in out), None)
+    return next((c for c in cands if c in out and _hw_works(c)), None)
 
 
 def find_silences(path, dur, noise_db=-35, min_dur=0.4):
